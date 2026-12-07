@@ -1,8 +1,8 @@
 /** @jsxImportSource @opentui/solid */
 import { Plugin } from "@opencode/plugin/tui"
 import type { KeymapCommand, PanelInput } from "@opencode/plugin/tui/context"
-import type { InputRenderable, MouseEvent, RGBA, ScrollBoxRenderable } from "@opentui/core"
-import { For, Show, createEffect, createSignal, onCleanup, type Accessor, type JSX } from "solid-js"
+import type { BoxRenderable, InputRenderable, MouseEvent, Renderable, RGBA, ScrollBoxRenderable } from "@opentui/core"
+import { For, Show, createEffect, createSignal, onCleanup, untrack, type Accessor, type JSX } from "solid-js"
 import { createStore } from "solid-js/store"
 import { STARTER_PROMPTS, threadFor } from "./chat.js"
 import { isRiskyOption, successor } from "./queue.js"
@@ -308,6 +308,8 @@ export default Plugin.define({
     const inputRefs = new Map<string, InputRenderable>()
     const pendingInputFocus = new Set<string>()
     const scrollRefs = new Map<string, ScrollBoxRenderable>()
+    const panelRootRefs = new Map<string, BoxRenderable>()
+    const lastChatFocus = new Map<string, Renderable>()
     const panelInputs = new Map<string, PanelInput>()
     const slotCleanups: Array<() => void> = []
     const restoreTimers = new Set<ReturnType<typeof setTimeout>>()
@@ -344,6 +346,46 @@ export default Plugin.define({
         context.data.location.default(),
     })
 
+    /** Checks whether `target` is inside our panel OR is a host wrapper ancestor of our panel. */
+    const isPanelRenderable = (sessionID: string, target: Renderable | null | undefined): boolean => {
+      if (!target) return false
+      if (target === inputRefs.get(sessionID)) return true
+      const root = panelRootRefs.get(sessionID)
+      if (!root) return false
+      // Walk up from target to see if target is inside root
+      let cur: { parent: unknown } | null = target
+      while (cur) {
+        if (cur === root) return true
+        cur = (cur.parent as { parent: unknown } | null) ?? null
+      }
+      // Walk up from root to see if target is a host wrapper enclosing root
+      let anc: { parent: unknown } | null = (root.parent as { parent: unknown } | null) ?? null
+      while (anc) {
+        if (anc === target) return true
+        anc = (anc.parent as { parent: unknown } | null) ?? null
+      }
+      return false
+    }
+
+    const isNormalChatPrompt = (sessionID: string, target: Renderable | null | undefined): boolean =>
+      target != null && !target.isDestroyed && isEditableRenderable(target) && !isPanelRenderable(sessionID, target)
+
+    const rememberChatFocus = (sessionID: string): void => {
+      const cur = context.renderer.currentFocusedRenderable
+      if (isNormalChatPrompt(sessionID, cur)) {
+        lastChatFocus.set(sessionID, cur!)
+      }
+    }
+
+    const dispatchFocusSessionPane = (): void => {
+      if (!context.keymap.commands().some((cmd) => cmd.id === "pane.focus.left")) return
+      try {
+        context.keymap.dispatch("pane.focus.left")
+      } catch {
+        // ignore if unavailable in the current layout
+      }
+    }
+
     const blurChatInput = (sessionID: string): void => {
       pendingInputFocus.delete(sessionID)
       const input = inputRefs.get(sessionID)
@@ -352,17 +394,19 @@ export default Plugin.define({
     }
 
     const armPanelOnClick = (sessionID: string, keepInput = false): void => {
-      setState("keyboardArmed", sessionID, true)
+      rememberChatFocus(sessionID)
       const panel = panelInputs.get(sessionID)
       if (panel && !panel.focused) panel.focus()
+      setState("keyboardArmed", sessionID, true)
       if (!keepInput) blurChatInput(sessionID)
     }
 
     const focusChatInput = (sessionID: string): void => {
+      rememberChatFocus(sessionID)
       pendingInputFocus.add(sessionID)
-      setState("keyboardArmed", sessionID, true)
       const panel = panelInputs.get(sessionID)
       if (panel && !panel.focused) panel.focus()
+      setState("keyboardArmed", sessionID, true)
       const input = inputRefs.get(sessionID)
       if (input && !input.focused) input.focus()
       setState("inputFocused", sessionID, true)
@@ -377,25 +421,73 @@ export default Plugin.define({
     }
 
     /**
-     * Opens the Attention panel WITHOUT taking keyboard focus away from the main prompt.
-     * Focus enters the panel only when the user explicitly clicks inside it.
+     * Returns focus cleanly from the Attention panel back to the normal chat pane/composer.
+     * Uses OpenCode's native `pane.focus.left` first so host pane-focus state stays in sync,
+     * then falls back to the last focused non-panel renderable if needed.
      */
-    const openPanelWithoutStealingFocus = (sessionID: string): void => {
-      if (context.ui.panel.current()?.name === PANEL_NAME) return
-      const prev = context.renderer.currentFocusedRenderable
+    const returnFocusToChat = (sessionID: string): void => {
       setState("keyboardArmed", sessionID, false)
-      context.ui.panel.open(PANEL_NAME)
-      if (!prev || prev.isDestroyed) return
-      const restore = () => {
+      blurChatInput(sessionID)
+      const panel = panelInputs.get(sessionID)
+      if (panel?.presentation === "fullscreen") {
+        panel.toggleFullscreen()
+      }
+      const moveFocus = () => {
         if (
           disposed ||
-          prev.isDestroyed ||
+          dialogOpen() ||
+          routedSessionID() !== sessionID ||
           state.keyboardArmed[sessionID] === true ||
           pendingInputFocus.has(sessionID)
         ) {
           return
         }
-        prev.focus()
+        const curBefore = context.renderer.currentFocusedRenderable
+        const needsHostMove =
+          panelInputs.get(sessionID)?.focused === true || !isNormalChatPrompt(sessionID, curBefore)
+        if (needsHostMove) dispatchFocusSessionPane()
+
+        const curAfter = context.renderer.currentFocusedRenderable
+        const saved = lastChatFocus.get(sessionID)
+        if (saved && !saved.isDestroyed && !isNormalChatPrompt(sessionID, curAfter)) {
+          saved.focus()
+        }
+      }
+      moveFocus()
+      queueMicrotask(moveFocus)
+      const timer = setTimeout(() => {
+        restoreTimers.delete(timer)
+        moveFocus()
+      }, 30)
+      restoreTimers.add(timer)
+    }
+
+    /**
+     * Opens the Attention panel WITHOUT taking keyboard focus away from the main prompt.
+     * Focus enters the panel only when the user explicitly clicks inside it.
+     */
+    const openPanelWithoutStealingFocus = (sessionID: string): void => {
+      if (context.ui.panel.current()?.name === PANEL_NAME) return
+      rememberChatFocus(sessionID)
+      const prev = context.renderer.currentFocusedRenderable
+      setState("keyboardArmed", sessionID, false)
+      context.ui.panel.open(PANEL_NAME)
+      const restore = () => {
+        if (
+          disposed ||
+          dialogOpen() ||
+          routedSessionID() !== sessionID ||
+          state.keyboardArmed[sessionID] === true ||
+          pendingInputFocus.has(sessionID)
+        ) {
+          return
+        }
+        if (panelInputs.get(sessionID)?.focused) dispatchFocusSessionPane()
+        const cur = context.renderer.currentFocusedRenderable
+        const target = prev && !prev.isDestroyed && isNormalChatPrompt(sessionID, prev) ? prev : lastChatFocus.get(sessionID)
+        if (target && !target.isDestroyed && !isNormalChatPrompt(sessionID, cur)) {
+          target.focus()
+        }
       }
       restore()
       queueMicrotask(restore)
@@ -502,7 +594,10 @@ export default Plugin.define({
       </Clickable>
     )
 
-    const refreshSnapshot = async (sessionID: string): Promise<void> => {
+    const refreshSnapshot = async (
+      sessionID: string,
+      opts: { returnFocusOnEmpty?: boolean } = {},
+    ): Promise<void> => {
       const version = (requestVersions.get(sessionID) ?? 0) + 1
       requestVersions.set(sessionID, version)
       try {
@@ -530,6 +625,9 @@ export default Plugin.define({
           setState("focusedItemID", sessionID, snapshot.open[0]?.id ?? "")
         } else if (snapshot.chat.length > prevChatLen && state.viewMode[sessionID] !== "inbox") {
           scrollPanelBottom(sessionID)
+        }
+        if (opts.returnFocusOnEmpty && prevOpen.length > 0 && snapshot.open.length === 0) {
+          returnFocusToChat(sessionID)
         }
         syncTicker()
       } catch (error) {
@@ -657,6 +755,9 @@ export default Plugin.define({
         rpc.answer({ sessionID, itemID: item.id, answer, typed }, rpcOpts(sessionID)),
       )
       if (result?.silent === true) showToast("Acknowledged silently.", "success")
+      if (result && (state.snapshots[sessionID]?.open.length ?? 0) === 0) {
+        returnFocusToChat(sessionID)
+      }
     }
 
     const answerOption = (sessionID: string, optionIndex: number): void => {
@@ -699,10 +800,13 @@ export default Plugin.define({
       }
     }
 
-    const dismissItem = (sessionID: string, itemID: string): void => {
-      void requestOk(sessionID, "Dismiss", () =>
+    const dismissItem = async (sessionID: string, itemID: string): Promise<void> => {
+      const result = await requestOk(sessionID, "Dismiss", () =>
         rpc.dismiss({ sessionID, itemID, reason: "Dismissed by user" }, rpcOpts(sessionID)),
       )
+      if (result && (state.snapshots[sessionID]?.open.length ?? 0) === 0) {
+        returnFocusToChat(sessionID)
+      }
     }
 
     const sendChat = async (
@@ -782,7 +886,10 @@ export default Plugin.define({
             errors.length > 0 ? "warning" : "success",
           )
         }
-        await refreshSnapshot(sessionID)
+        await refreshSnapshot(sessionID, { returnFocusOnEmpty: true })
+        if ((state.snapshots[sessionID]?.open.length ?? 0) === 0) {
+          returnFocusToChat(sessionID)
+        }
       } catch (error) {
         showToast(`Batch acknowledgment failed: ${errorMessage(error)}`, "error")
         await refreshSnapshot(sessionID)
@@ -847,21 +954,26 @@ export default Plugin.define({
 
       createEffect(() => {
         const sid = sessionID()
+        const focused = props.panel.focused
         panelInputs.set(sid, props.panel)
-        setState("panelFocused", sid, props.panel.focused)
-        if (!state.snapshots[sid]) ensureSnapshot(sid)
-        if (props.panel.focused && pendingInputFocus.has(sid)) {
-          queueMicrotask(() => {
-            if (disposed || !pendingInputFocus.delete(sid)) return
-            const latest = inputRefs.get(sid)
-            if (latest && !latest.focused) latest.focus()
-          })
-        }
-        // When focus leaves the panel (e.g. user clicked main chat), disarm panel shortcuts & blur DISCUSS input
-        if (!props.panel.focused && !pendingInputFocus.has(sid)) {
-          if (state.keyboardArmed[sid]) setState("keyboardArmed", sid, false)
-          blurChatInput(sid)
-        }
+        setState("panelFocused", sid, focused)
+        untrack(() => {
+          if (!state.snapshots[sid]) ensureSnapshot(sid)
+          if (focused && pendingInputFocus.has(sid)) {
+            queueMicrotask(() => {
+              if (disposed || !pendingInputFocus.delete(sid)) return
+              const latest = inputRefs.get(sid)
+              if (latest && !latest.focused) latest.focus()
+            })
+          }
+          // Capture normal chat prompt while panel is unfocused (so even keyboard-only entry knows where to return)
+          if (!focused) rememberChatFocus(sid)
+          // When focus leaves the panel (e.g. user clicked main chat), disarm panel shortcuts & blur DISCUSS input
+          if (!focused && !pendingInputFocus.has(sid)) {
+            if (state.keyboardArmed[sid]) setState("keyboardArmed", sid, false)
+            blurChatInput(sid)
+          }
+        })
         onCleanup(() => {
           if (panelInputs.get(sid) === props.panel) panelInputs.delete(sid)
           setState("panelFocused", sid, false)
@@ -1191,6 +1303,13 @@ export default Plugin.define({
 
       return (
         <box
+          ref={(el) => {
+            const sid = sessionID()
+            panelRootRefs.set(sid, el)
+            onCleanup(() => {
+              if (panelRootRefs.get(sid) === el) panelRootRefs.delete(sid)
+            })
+          }}
           flexDirection="column"
           flexGrow={1}
           width="100%"
@@ -1360,7 +1479,7 @@ export default Plugin.define({
                     )}
                   </Show>
                   <Show when={item().autoCaptured === true && item().status === "open"}>
-                    {chipButton("[Dismiss]", () => dismissItem(props.sessionID, item().id), {
+                    {chipButton("[Dismiss]", () => void dismissItem(props.sessionID, item().id), {
                       sessionID: props.sessionID,
                       color: theme.text.feedback.error.base,
                     })}
@@ -2072,7 +2191,16 @@ export default Plugin.define({
       const routeSessionID = routedSessionID()
       const panel = context.ui.panel.current()
       const visibleSessionID = panel?.name === PANEL_NAME ? panel.sessionID : routeSessionID
-      if (visibleSessionID) void refreshSnapshot(visibleSessionID)
+      const wasInPanel =
+        change.reason === "answered" &&
+        change.sessionID === visibleSessionID &&
+        (panelInputs.get(change.sessionID)?.focused === true ||
+          state.panelFocused[change.sessionID] === true ||
+          state.keyboardArmed[change.sessionID] === true ||
+          state.inputFocused[change.sessionID] === true)
+      if (visibleSessionID) {
+        void refreshSnapshot(visibleSessionID, { returnFocusOnEmpty: wasInPanel })
+      }
       if (change.sessionID !== visibleSessionID && state.snapshots[change.sessionID]) {
         void refreshSnapshot(change.sessionID)
       }
@@ -2140,6 +2268,8 @@ export default Plugin.define({
       inputRefs.clear()
       pendingInputFocus.clear()
       scrollRefs.clear()
+      panelRootRefs.clear()
+      lastChatFocus.clear()
       panelInputs.clear()
     }
   },

@@ -515,7 +515,10 @@ export default Plugin.define({
       return listed?.location
     }
 
-    async function refresh(connection: SessionConnection): Promise<void> {
+    async function refresh(
+      connection: SessionConnection,
+      opts: { returnFocusOnEmpty?: boolean } = {},
+    ): Promise<void> {
       const version = ++connection.version
       setSessionStates(connection.key, "loading", true)
       try {
@@ -535,6 +538,14 @@ export default Plugin.define({
           setSessionStates(connection.key, "focusID", successor(prevOpen, currentFocus, snapshot.open))
         } else if (!snapshot.open.some((item) => item.id === currentFocus)) {
           setSessionStates(connection.key, "focusID", snapshot.open[0]?.id ?? "")
+        }
+        if (
+          opts.returnFocusOnEmpty &&
+          prevOpen.length > 0 &&
+          snapshot.open.length === 0 &&
+          ctx.sessions.current()?.key === connection.key
+        ) {
+          ctx.screen.current()?.composer.focus()
         }
         for (const other of snapshot.otherSessions) {
           if (other.openCount > 0 && other.sessionID !== snapshot.sessionID) {
@@ -591,8 +602,9 @@ export default Plugin.define({
         const connection = connections.get(key)
         if (connection === undefined) continue
         const snapshotSessionID = sessionStates[key]?.snapshot?.sessionID
-        if (refreshAll || connection.sessionID === change.sessionID || snapshotSessionID === change.sessionID) {
-          void refresh(connection)
+        const isTargetSession = connection.sessionID === change.sessionID || snapshotSessionID === change.sessionID
+        if (refreshAll || isTargetSession) {
+          void refresh(connection, { returnFocusOnEmpty: change.reason === "answered" && isTargetSession })
         }
       }
     }
@@ -733,7 +745,10 @@ export default Plugin.define({
           })
           setSessionStates(sessionStateKey, "answerDraft", "")
           const connection = ensureConnection(session.server, session.id)
-          void refresh(connection)
+          await refresh(connection, { returnFocusOnEmpty: true })
+          if ((sessionStates[sessionStateKey]?.snapshot?.open.length ?? 0) === 0) {
+            input.panel.screen.composer.focus()
+          }
         } catch (error) {
           ctx.toast.show({
             title: ctx.t("answerFailed"),
@@ -786,7 +801,11 @@ export default Plugin.define({
             return
           }
           ctx.toast.show({ title: ctx.t("dismissed"), variant: "success" })
-          void refresh(ensureConnection(session.server, session.id))
+          const connection = ensureConnection(session.server, session.id)
+          await refresh(connection, { returnFocusOnEmpty: true })
+          if ((sessionStates[session.key]?.snapshot?.open.length ?? 0) === 0) {
+            input.panel.screen.composer.focus()
+          }
         } catch (error) {
           ctx.toast.show({ title: ctx.t("unknownError"), description: errorMessage(error), variant: "error" })
         }
@@ -892,7 +911,11 @@ export default Plugin.define({
               ? { description: errors.join("\n"), variant: "error" }
               : { variant: "success" }),
           })
-          void refresh(ensureConnection(session.server, session.id))
+          const connection = ensureConnection(session.server, session.id)
+          await refresh(connection, { returnFocusOnEmpty: true })
+          if ((sessionStates[session.key]?.snapshot?.open.length ?? 0) === 0) {
+            input.panel.screen.composer.focus()
+          }
         } catch (error) {
           ctx.toast.show({ title: ctx.t("unknownError"), description: errorMessage(error), variant: "error" })
         }
