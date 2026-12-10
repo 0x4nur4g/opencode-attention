@@ -7,8 +7,10 @@ import {
   byPriority,
   deliveryForAnswer,
   focusIndex,
+  isPlainAckAnswer,
   isRiskyItem,
   isRiskyOption,
+  redactSecrets,
   successor,
   validateNewItem,
   type AnswerRecord,
@@ -302,11 +304,56 @@ describe("risk helpers", () => {
   })
 })
 
+describe("isPlainAckAnswer", () => {
+  test("accepts any option defined on a kind: ack item when untyped and without custom chat", () => {
+    const item = makeItem({ kind: "ack", options: ["Understood, continue later"] })
+
+    expect(isPlainAckAnswer(item, "Understood, continue later", false, false)).toBe(true)
+    expect(isPlainAckAnswer(item, "  understood, continue later  ", false, false)).toBe(true)
+  })
+
+  test("accepts answers starting with acknowledge and short built-in ack words", () => {
+    const item = makeItem({ kind: "ack", options: ["Done"] })
+
+    expect(isPlainAckAnswer(item, "Acknowledge the blocker", false, false)).toBe(true)
+    expect(isPlainAckAnswer(item, "  acknowledged ", false, false)).toBe(true)
+    expect(isPlainAckAnswer(item, "ok", false, false)).toBe(true)
+    expect(isPlainAckAnswer(item, "noted", false, false)).toBe(true)
+  })
+
+  test("rejects empty answers, unrecognized non-option text, typed answers, custom user chat, and non-ack items", () => {
+    const ack = makeItem({ kind: "ack", options: ["Understood, continue later"] })
+    const decision = makeItem({ kind: "decision", options: ["Acknowledge"] })
+
+    expect(isPlainAckAnswer(ack, "", false, false)).toBe(false)
+    expect(isPlainAckAnswer(ack, "   ", false, false)).toBe(false)
+    expect(isPlainAckAnswer(ack, "something else", false, false)).toBe(false)
+    expect(isPlainAckAnswer(ack, "Understood, continue later", true, false)).toBe(false)
+    expect(isPlainAckAnswer(ack, "Understood, continue later", false, true)).toBe(false)
+    expect(isPlainAckAnswer(decision, "Acknowledge", false, false)).toBe(false)
+  })
+})
+
 describe("deliveryForAnswer", () => {
   test("records a plain ack silently without resuming the session", () => {
     const item = makeItem({ kind: "ack", options: ["Acknowledge"] })
 
     expect(deliveryForAnswer(item, "  Got it ", false, false)).toEqual({
+      delivery: "queue",
+      resume: false,
+      silentAck: true,
+    })
+  })
+
+  test("records a custom ack option and acknowledge-prefixed answer silently", () => {
+    const customOptionAck = makeItem({ kind: "ack", options: ["Understood, continue later"] })
+
+    expect(deliveryForAnswer(customOptionAck, "Understood, continue later", false, false)).toEqual({
+      delivery: "queue",
+      resume: false,
+      silentAck: true,
+    })
+    expect(deliveryForAnswer(customOptionAck, "Acknowledge the blocker", false, false)).toEqual({
       delivery: "queue",
       resume: false,
       silentAck: true,
@@ -381,5 +428,48 @@ describe("answerLogLine", () => {
     expect(line.endsWith("\n")).toBe(true)
     expect([...line].filter((character) => character === "\n")).toHaveLength(1)
     expect(JSON.parse(line)).toEqual(record)
+  })
+})
+
+describe("redactSecrets", () => {
+  test("redacts all supported secret token formats", () => {
+    const tokens = [
+      "vigil_1234567890ab",
+      "sdp_1234567890ab",
+      "sk-proj-1234567890abcdef",
+      "ghp_1234567890abcdef1234",
+      "glpat-abcdef123456",
+      "AIzaSyD1234567890abcdefghij",
+      "xoxb-1234567890-abcdef",
+      "AKIAIOSFODNN7EXAMPLE",
+      "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
+      "bearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
+      "BEARER abcdefghijklmnop+qrst/uvw==",
+    ]
+
+    for (const token of tokens) {
+      expect(redactSecrets(`token=${token}`)).toBe("token=[REDACTED]")
+    }
+  })
+
+  test("redacts multiple secrets in one string and tokens ending with hyphen or dot", () => {
+    const input =
+      "first=sk-proj-1234567890abcde- second=Bearer eyJhbGciOiJIUzI1NiJ9.payload. third=vigil_1234567890ab-"
+
+    expect(redactSecrets(input)).toBe("first=[REDACTED] second=[REDACTED] third=[REDACTED]")
+  })
+
+  test("leaves normal text, short prefixes, embedded prefixes, and overlong AKIA strings unchanged", () => {
+    for (const text of [
+      "sk-short",
+      "AKIA123",
+      "Use option 1",
+      "Bearer short",
+      "prefixsk-1234567890abcdef12",
+      "fooAKIAIOSFODNN7EXAMPLE",
+      "AKIAIOSFODNN7EXAMPLEEXTRA",
+    ]) {
+      expect(redactSecrets(text)).toBe(text)
+    }
   })
 })

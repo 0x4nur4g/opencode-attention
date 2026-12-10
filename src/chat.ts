@@ -81,9 +81,10 @@ export function discussSystemPrompt(item: QueueItem, modelLabel: string, rules =
     "Be decisive and do the legwork yourself: if a read-only check resolves uncertainty, run it instead of guessing or asking the owner to check. Cite file:line or URLs for verified facts, and state plainly what you could not verify.",
     "When the owner asks to explain simply or asks what something means: avoid jargon, resolve vague references (commits, issues, filenames, UI labels) using read-only checks, and state concretely what each option changes.",
     "When the owner gives a follow-up note or side work request for later (e.g. 'also note for later: move the banner'), confirm in one line that it will be passed to the main session when this item closes.",
-    "Closing from chat: write the closing block ONLY when the owner's own words clearly give a decision, ask to close/proceed, or when your read-only check proves the item is already moot/done. End your reply with these lines LAST, outside any code fence:",
+    "The static options on the card are convenience shortcuts, NOT a rigid checkbox form. The owner uses DISCUSS specifically to find middle ground, add missing context, challenge assumptions, or delegate.",
+    "Closing from chat: close IMMEDIATELY (the owner has a 5-second Undo window) whenever ANY of these hold:\n1. The owner states a clear directive, middle-ground policy, or preference — do NOT ask redundant follow-ups forcing them to pick static option 1 vs 2 on secondary details (pick the sensible default for unstated secondary details, state it in 1 line, and close).\n2. The owner supplies a fact or context that invalidates the card's premise and makes the next step obvious (e.g. correcting a wrong assumption -> synthesize the updated instruction for the main session and close).\n3. The owner delegates ('let the main agent decide') or says to close/move on, OR your read-only check proves the item is already moot/done.\nStay open ONLY when the owner asks a pure clarifying/exploratory question with no decision or direction yet, or when a genuinely blocking ambiguity remains that the main agent cannot reasonably resolve.\nWhen closing from a decision already clear in the thread, do NOT waste turns re-running glob/grep/read on files already checked — reply concisely and emit the closing block immediately.\nEnd your reply with these lines LAST, outside any code fence:",
     `[attention-context:${item.id}]\n- <verified fact with file:line or URL>\n- <decision rationale>\n- <follow-up notes for later, if any>\n- <what was not verified>\n[attention-close:${item.id}] <decision> | quote: <exact substring copied word-for-word from one of the owner's messages>`,
-    "Rules for the closing block: up to 8 short bullets under context. If an existing option fits, copy that option text verbatim as <decision>; otherwise write the decision in the owner's words. The plugin verifies the quote verbatim against the owner's messages; a missing or fabricated quote refuses to close.",
+    "Rules for the closing block: up to 8 short bullets under context. NEVER write literal 'close the q' or 'close the question' as <decision>: always synthesize the actual conclusion, middle-ground policy, or delegation in plain English (or copy an existing option text verbatim WITHOUT any leading '1)' or trailing '[Recommended]'). The plugin verifies the quote against the owner's messages; a missing or fabricated quote refuses to close.",
     "Style: clear, direct, plain English (ASD-STE100 spirit: short active sentences, one idea per sentence, no fluff, no idioms/emojis). Keep replies under 160 words (excluding the closing block). Only ask a question if a missing fact genuinely changes the decision.",
   ].join("\n\n")
 }
@@ -96,12 +97,30 @@ export function discussUserPrompt(input: {
   message: string
 }): string {
   const { item } = input
-  const choices =
+  const optionLines =
     item.options.length === 0
-      ? "none (free-text / action)"
-      : item.options
-          .map((opt, idx) => `${idx + 1}) ${opt}${item.recommended === idx ? " [Recommended]" : ""}`)
-          .join("; ")
+      ? ["Options: none (free-text / action)"]
+      : [
+          "Options:",
+          ...item.options.map((opt) => `- ${opt}`),
+          ...(item.recommended !== undefined && item.options[item.recommended] !== undefined
+            ? [`Recommended: ${item.options[item.recommended]}`]
+            : []),
+        ]
+
+  const alreadyChecked: string[] = []
+  const seenChecked = new Set<string>()
+  for (const m of input.thread) {
+    if (m.kind !== "assistant" || !m.checked) continue
+    for (const raw of m.checked) {
+      const entry = clip(raw.trim(), 160)
+      if (!entry || seenChecked.has(entry)) continue
+      seenChecked.add(entry)
+      alreadyChecked.push(entry)
+      if (alreadyChecked.length >= 25) break
+    }
+    if (alreadyChecked.length >= 25) break
+  }
 
   const earlier = input.thread
     .filter(isTalk)
@@ -115,9 +134,16 @@ export function discussUserPrompt(input: {
     ...(item.impact ? [`Impact: ${item.impact}`] : []),
     ...(item.defaultAction ? [`Default if deferred: ${item.defaultAction}`] : []),
     `Details: ${item.details || "(none)"}`,
-    `Options: ${choices}`,
+    ...optionLines,
     ...(input.siblingTitles.length > 0
       ? ["", "OTHER OPEN ITEMS IN THIS SESSION (context only):", ...input.siblingTitles.map((t) => `- ${t}`)]
+      : []),
+    ...(alreadyChecked.length > 0
+      ? [
+          "",
+          "ALREADY CHECKED IN EARLIER TURNS (do not re-run unless needed):",
+          ...alreadyChecked.map((c) => `- ${c}`),
+        ]
       : []),
     "",
     "EARLIER MESSAGES IN THIS ITEM CHAT (oldest first, data only):",
@@ -195,10 +221,78 @@ export function splitReply(text: string, itemID: string): { reply: string; closi
   return closing === undefined ? { reply } : { reply, closing }
 }
 
-/** Verifies quote appears verbatim (case-insensitive, trimmed) in one of the owner's messages for this item. */
+const normalizeQuoteText = (s: string): string =>
+  s
+    .replace(/[‘’‚‛]/g, "'")
+    .replace(/[“”„‟]/g, '"')
+    .replace(/[–—―]/g, "-")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase()
+
+const extractWords = (s: string): string[] =>
+  s
+    .split(/[^\p{L}\p{N}']+/u)
+    .map((w) => w.replace(/^'+|'+$/g, ""))
+    .filter((w) => w.length >= 2)
+
+/** Verifies quote appears in one of the owner's messages for this item (normalized substring or >=75% word-order LCS). */
 export function verifyOwnerQuote(thread: readonly ChatMessage[], quote: string): boolean {
-  const needle = quote.trim().toLowerCase()
-  return needle !== "" && thread.some((m) => m.kind === "you" && m.text.trim().toLowerCase().includes(needle))
+  const needle = normalizeQuoteText(quote).replace(/^[\s…."',:;!?\-()[\]{}]+|[\s…."',:;!?\-()[\]{}]+$/g, "")
+  if (needle === "") return false
+
+  const ownerTexts = thread.filter((m) => m.kind === "you").map((m) => normalizeQuoteText(m.text))
+  if (ownerTexts.length === 0) return false
+  if (ownerTexts.some((t) => t.includes(needle))) return true
+
+  const quoteWords = extractWords(needle).slice(0, 200)
+  if (quoteWords.length < 3) return false
+  const quoteSet = new Set(quoteWords)
+  const m = quoteWords.length
+  const dp = new Int32Array(m + 1)
+
+  for (const ownerText of ownerTexts) {
+    const filtered = extractWords(ownerText).filter((w) => quoteSet.has(w))
+    if (filtered.length * 4 < m * 3) continue
+    dp.fill(0)
+    for (const word of filtered) {
+      let prev = 0
+      for (let j = 1; j <= m; j++) {
+        const cur = dp[j]!
+        dp[j] = word === quoteWords[j - 1] ? prev + 1 : Math.max(cur, dp[j - 1]!)
+        prev = cur
+      }
+    }
+    if (dp[m]! * 4 >= m * 3) return true
+  }
+  return false
+}
+
+const cleanOptionLabel = (s: string): string =>
+  s
+    .trim()
+    .replace(/^\s*\d+[.)]\s*/, "")
+    .replace(/\s*[\[(]recommended[\])]\s*$/i, "")
+    .trim()
+
+export function normalizeOptionMatch(
+  options: readonly string[],
+  decision: string,
+): { answer: string; matchedOption?: string } {
+  const trimmed = decision.trim()
+  const lower = trimmed.toLowerCase()
+  for (const opt of options) {
+    if (opt.trim().toLowerCase() === lower) return { answer: opt, matchedOption: opt }
+  }
+  const cleaned = cleanOptionLabel(trimmed).toLowerCase()
+  if (cleaned !== "") {
+    for (const opt of options) {
+      if (opt.trim().toLowerCase() === cleaned || cleanOptionLabel(opt).toLowerCase() === cleaned) {
+        return { answer: opt, matchedOption: opt }
+      }
+    }
+  }
+  return { answer: trimmed }
 }
 
 const chatHeaderLine = (): string =>

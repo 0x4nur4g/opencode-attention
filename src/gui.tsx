@@ -374,7 +374,7 @@ export default Plugin.define({
       customAnswer: "Custom answer",
       answerPlaceholder: "Type an answer or add context…",
       submit: "Submit",
-      dismissCaptured: "Dismiss captured item",
+      dismiss: "Dismiss",
       discuss: "DISCUSS",
       discussIntro: "Ask a read-only partner to explain or verify this item.",
       whatIfOne: "What happens if I pick 1?",
@@ -409,7 +409,7 @@ export default Plugin.define({
       emptyInbox: "No open items in this session.",
       arrived: "New item needs attention",
       snoozed: "Item snoozed",
-      dismissed: "Captured item dismissed",
+      dismissed: "Item dismissed",
       answeredToast: "Answer sent",
       answerFailed: "Could not send the answer",
       chatFailed: "Could not send the message",
@@ -604,7 +604,10 @@ export default Plugin.define({
         const snapshotSessionID = sessionStates[key]?.snapshot?.sessionID
         const isTargetSession = connection.sessionID === change.sessionID || snapshotSessionID === change.sessionID
         if (refreshAll || isTargetSession) {
-          void refresh(connection, { returnFocusOnEmpty: change.reason === "answered" && isTargetSession })
+          void refresh(connection, {
+            returnFocusOnEmpty:
+              (change.reason === "answered" || change.reason === "withdrawn") && isTargetSession,
+          })
         }
       }
     }
@@ -1151,15 +1154,13 @@ export default Plugin.define({
                     </ctx.ui.Button>
                   </div>
                 </Show>
-                <Show when={item.autoCaptured}>
-                  <ctx.ui.Button
-                    variant="ghost-muted"
-                    icon="circle-x"
-                    onClick={() => void dismissItem(item.id)}
-                  >
-                    {ctx.t("dismissCaptured")}
-                  </ctx.ui.Button>
-                </Show>
+                <ctx.ui.Button
+                  variant="ghost-muted"
+                  icon="circle-x"
+                  onClick={() => void dismissItem(item.id)}
+                >
+                  {ctx.t("dismiss")}
+                </ctx.ui.Button>
               </div>
             </div>
 

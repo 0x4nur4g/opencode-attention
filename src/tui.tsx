@@ -1229,6 +1229,19 @@ export default Plugin.define({
             }),
           },
           {
+            id: "attention.dismiss",
+            title: "Dismiss item",
+            group: "Attention",
+            bind: "shift+d",
+            run: guardKey(() => {
+              if (isInbox()) return false
+              const sid = sessionID()
+              const item = selectedOpenItem(sid)
+              if (!item) return false
+              void dismissItem(sid, item.id)
+            }),
+          },
+          {
             id: "attention.retry-chat",
             title: "Retry failed reply",
             group: "Attention",
@@ -1478,8 +1491,8 @@ export default Plugin.define({
                       { sessionID: props.sessionID, color: theme.text.muted },
                     )}
                   </Show>
-                  <Show when={item().autoCaptured === true && item().status === "open"}>
-                    {chipButton("[Dismiss]", () => void dismissItem(props.sessionID, item().id), {
+                  <Show when={item().status === "open"}>
+                    {chipButton("[D] Dismiss", () => void dismissItem(props.sessionID, item().id), {
                       sessionID: props.sessionID,
                       color: theme.text.feedback.error.base,
                     })}
@@ -2192,7 +2205,7 @@ export default Plugin.define({
       const panel = context.ui.panel.current()
       const visibleSessionID = panel?.name === PANEL_NAME ? panel.sessionID : routeSessionID
       const wasInPanel =
-        change.reason === "answered" &&
+        (change.reason === "answered" || change.reason === "withdrawn") &&
         change.sessionID === visibleSessionID &&
         (panelInputs.get(change.sessionID)?.focused === true ||
           state.panelFocused[change.sessionID] === true ||

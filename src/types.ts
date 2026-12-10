@@ -122,7 +122,7 @@ export interface AttentionOptions {
   discuss?: {
     /** Model spec as "provider/model" or "provider/model#variant". */
     model?: string
-    /** Max tool/model steps for a single DISCUSS reply (default: 12). */
+    /** Max tool/model steps for a single DISCUSS reply (default: 6). */
     maxTurns?: number
     /** Timeout per DISCUSS reply in ms (default: 180000). */
     timeoutMs?: number

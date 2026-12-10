@@ -3,7 +3,7 @@ import { realpathSync } from "node:fs"
 // Strict read-only guard for the isolated DISCUSS side-chat (pure TypeScript, no subprocess overhead).
 
 export const SECRET_PATH_RE =
-  /(^|[/:])(\.env[^/]*|\.ssh|\.aws|\.gnupg|\.netrc|\.npmrc|\.pypirc|\.git-credentials|\.claude\.json|\.credentials[^/]*|id_[a-z0-9_]+|[^/]*\.(pem|key|p12|pfx|kdbx)|[^/]*secret[^/]*|[^/]*token[^/]*|[^/]*password[^/]*|Keychains)($|[/:])/i
+  /(^|[/:])(\.env[^/]*|\.ssh|\.aws|\.gnupg|\.netrc|\.npmrc|\.pypirc|\.git-credentials|\.claude\.json|\.credentials[^/]*|opencode\.jsonc?|auth\.json|hosts\.yml|service\.json|id_[a-z0-9_]+|[^/]*\.(pem|key|p12|pfx|kdbx)|[^/]*secret[^/]*|[^/]*token[^/]*|[^/]*password[^/]*|Keychains)($|[/:])/i
 
 export const READ_ONLY_BUILTIN_TOOLS = new Set(["read", "grep", "glob", "websearch", "webfetch", "shell"])
 

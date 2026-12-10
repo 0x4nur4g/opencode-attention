@@ -2,7 +2,7 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFile
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import type { ChatMessage, OtherSessionSummary, QueueItem } from "./types.js"
-import { ANSWER_LOG, answerLogLine, byPriority } from "./queue.js"
+import { ANSWER_LOG, answerLogLine, byPriority, redactSecrets } from "./queue.js"
 import type { AnswerRecord } from "./queue.js"
 import { CHAT_KEEP_MESSAGES, CHAT_KEEP_MS } from "./chat.js"
 
@@ -172,13 +172,14 @@ export class AttentionStore {
   }
 
   putItem(item: QueueItem): void {
-    let map = this.itemsByRoot.get(item.rootSessionID)
+    const safeItem: QueueItem = item.answer !== undefined ? { ...item, answer: redactSecrets(item.answer) } : item
+    let map = this.itemsByRoot.get(safeItem.rootSessionID)
     if (!map) {
       map = new Map()
-      this.itemsByRoot.set(item.rootSessionID, map)
+      this.itemsByRoot.set(safeItem.rootSessionID, map)
     }
-    map.set(item.id, item)
-    this.writeJson(this.itemPath(item.rootSessionID, item.id), item)
+    map.set(safeItem.id, safeItem)
+    this.writeJson(this.itemPath(safeItem.rootSessionID, safeItem.id), safeItem)
   }
 
   otherSessionsWithOpen(excludeRootSessionID: string): OtherSessionSummary[] {
@@ -210,7 +211,8 @@ export class AttentionStore {
   }
 
   setChat(rootSessionID: string, messages: ChatMessage[], now = Date.now()): void {
-    const trimmed = messages.slice(-CHAT_KEEP_MESSAGES)
+    const sanitized = messages.map((m): ChatMessage => (m.kind === "sent" ? { ...m, text: redactSecrets(m.text) } : m))
+    const trimmed = sanitized.slice(-CHAT_KEEP_MESSAGES)
     const entry: StoredChatFile = { at: now, messages: trimmed }
     this.chatByRoot.set(rootSessionID, entry)
     this.writeJson(this.chatPath(rootSessionID), entry)
@@ -236,10 +238,15 @@ export class AttentionStore {
   }
 
   appendAnswerLog(record: AnswerRecord): void {
+    const safeRecord: AnswerRecord = {
+      ...record,
+      answer: redactSecrets(record.answer),
+      ...(record.custom !== undefined ? { custom: redactSecrets(record.custom) } : {}),
+    }
     const logPath = join(this.rootDir, ANSWER_LOG)
     mkdirSync(this.rootDir, { recursive: true, mode: 0o700 })
     const existed = existsSync(logPath)
-    appendFileSync(logPath, answerLogLine(record), { mode: 0o600 })
+    appendFileSync(logPath, answerLogLine(safeRecord), { mode: 0o600 })
     if (!existed) {
       try {
         chmodSync(logPath, 0o600)

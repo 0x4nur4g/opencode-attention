@@ -14,13 +14,13 @@ In long or autonomous sessions, routine tool output buries the 5% of things that
 - **Truly silent acknowledgments:** Clicking or pressing `a` on a plain `ack` item records it in `answers-log.jsonl` and injects it into the session's next turn context without enqueuing a prompt or waking the agent. Typing a comment/override or discussing first wakes and steers the session normally.
 - **Native tools + live open-queue awareness:** Exposes `attention_post`, `attention_update`, `attention_withdraw`, and `attention_list`, and injects currently open and silently acknowledged items into model context so the agent avoids duplicates and withdraws moot items.
 - **Subagent rollup & cross-session awareness:** Items posted by subagents automatically surface in the root session's panel (tagged with the subagent) and route answers back to the originating session. Cross-session badges let you jump straight to other sessions needing attention.
-- **Idle Attention Catcher** (on by default): When a session goes idle without posting an item and no background work is running, a lightweight check inspects the final response for buried questions, approval requests, or critical caveats and surfaces an `[auto]` card you can answer, acknowledge, or dismiss.
+- **Idle Reconciler & Catcher** (on by default): When a session goes idle and no background work is running, a lightweight check automatically withdraws open items already answered or superseded in chat, and captures missed questions, approval requests, or critical caveats as `[auto]` cards (skipping report contents and polite closers).
 - **Isolated read-only DISCUSS partner:**
   - One-key **`Explain simply` (`e`)** translates jargon-heavy cards into plain English after checking referenced files, commits, and issues.
-  - Runs inside an isolated, archived scratch session (removed immediately after replying — never leaks into or wakes the main session) enforced by both session permissions and a strict read-only tool/shell/secret-file/Cypher guard.
+  - Runs inside an isolated, archived scratch session (removed immediately after replying — never leaks into or wakes the main session) enforced by both session permissions and a strict read-only tool/shell/secret-file/Cypher guard (blocks reading OpenCode/auth/hosts/service configs in DISCUSS).
   - **Quote-verified auto-close + 5s Undo:** When your own words in chat give a decision, the plugin verifies the closing quote verbatim against your messages and starts a 5-second countdown with `Undo` (`u`) before sending `[attention:<id>] <decision>` + `[PANE MODEL] RELEVANT CONTEXT` + the full attributed chat (`[OWNER]` lines are never truncated).
-- **Fast triage ergonomics:** Focus view (`1`–`9`, `a`, `t`, `e`, `s` snooze, `d` details, `c` chat) + Inbox view (`i`) with urgency groups, `Batch-Ack` (`Shift+A`) for safe FYIs, auto-advance to next open item, and closed-item history.
-- **Durable audit log:** Every answer and rollback is appended to `<queueDir>/answers-log.jsonl` (`0600`).
+- **Fast triage ergonomics:** Focus view (`1`–`9`, `a`, `t`, `e`, `s` snooze, `d` details, `Shift+D` / `[Dismiss]` to silently dismiss any stale/obsolete item without messaging the main session, `c` chat) + Inbox view (`i`) with urgency groups, `Batch-Ack` (`Shift+A`) for safe FYIs, auto-advance to next open item, and closed-item history.
+- **Durable audit log & redaction:** Every answer and rollback is appended to `<queueDir>/answers-log.jsonl` (`0600`) with credential tokens redacted from persisted logs while still delivering pasted tokens to the live session.
 
 ## Install
 
@@ -58,7 +58,7 @@ All options are optional:
         "notifyOnArrival": true,
         "discuss": {
           "model": "openai/gpt-6-luna-fast#max",
-          "maxTurns": 12,
+          "maxTurns": 6,
           "timeoutMs": 180000
         },
         "idleCatcher": {
@@ -81,6 +81,8 @@ Model specs use `"provider/model"` or `"provider/model#variant"`. When `discuss.
 3. The current session's active model
 4. OpenCode's default model
 
+When inheriting from `explore`, the current session, or OpenCode's default model (no explicit model configured), heavy reasoning variants (`#max`, `#xhigh`, `#high`) are stripped automatically so DISCUSS and the Idle Reconciler stay fast. An explicit `discuss.model` or `idleCatcher.model` (including any `#variant`) is used verbatim.
+
 ## Controls
 
 ### TUI (`./tui`)
@@ -96,6 +98,7 @@ Model specs use `"provider/model"` or `"provider/model#variant"`. When `discuss.
   - `j` / `k` or `↑` / `↓` (and `PageUp` / `PageDown`): scroll card & DISCUSS thread (in Inbox view: move selection cursor + `Enter` to open)
   - `i`: toggle Inbox / Focus view
   - `Shift+A`: Batch-Ack all safe `ack` items
+  - `Shift+D`: Dismiss current open item silently (no prompt sent to session)
   - `d`: toggle full details
   - `c` or `Tab`: focus DISCUSS chat input (`Esc` or `Tab` exits back to hotkeys without interrupting the main session)
   - `u`: Undo pending chat close

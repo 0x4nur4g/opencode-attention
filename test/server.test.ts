@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs"
 import { join } from "node:path"
-import { setupAttention } from "../src/index.js"
-import type { SessionSnapshot } from "../src/types.js"
+import { resolveOptions, setupAttention } from "../src/index.js"
+import { resolveFastModel, stripHeavyVariant } from "../src/discuss.js"
+import { parseReconcileResponse } from "../src/catcher.js"
+import type { ModelSpec, SessionSnapshot } from "../src/types.js"
 import { ANSWER_LOG } from "../src/queue.js"
 
 const tempDirs: string[] = []
@@ -32,12 +34,14 @@ interface MockPromptCall {
 function createMockContext(opts: {
   queueDir: string
   idleCatcherEnabled?: boolean
-  sessions?: Record<string, { id: string; parentID?: string; title?: string; agent?: string }>
+  sessions?: Record<string, { id: string; parentID?: string; title?: string; agent?: string; model?: ModelSpec }>
   sessionContexts?: Record<string, any[]>
   discussReplyText?: string
   discussToolAttempt?: { tool: string; input: unknown }
-  failPrompt?: boolean
-  catcherOutput?: string
+  onScratchPrompt?: (input: MockPromptCall, scratchIndex: number) => Promise<string | void> | string | void
+  exploreModel?: ModelSpec | null
+  failPrompt?: boolean | ((sessionID: string) => boolean)
+  catcherOutput?: string | ((prompt: string) => string)
 }) {
   const tools = new Map<string, any>()
   const rpcHandlers: Record<string, (input: any, ctx: any) => Promise<any>> = {}
@@ -124,6 +128,12 @@ function createMockContext(opts: {
       prompt: async (input: MockPromptCall) => {
         // Scratch discuss session prompt simulates tool calls + assistant reply
         if (input.sessionID.startsWith("ses_scratch_")) {
+          const scratchIndex = Number(input.sessionID.replace("ses_scratch_", "")) || 1
+          let customReply: string | undefined
+          if (opts.onScratchPrompt) {
+            const res = await opts.onScratchPrompt(input, scratchIndex)
+            if (typeof res === "string") customReply = res
+          }
           if (opts.discussToolAttempt) {
             for (const fn of hooks["tool.execute.before"] ?? []) {
               await fn({
@@ -135,15 +145,16 @@ function createMockContext(opts: {
           }
           sessionContexts[input.sessionID] = [
             {
-              id: "msg_disc_1",
+              id: `msg_disc_${scratchIndex}`,
               type: "assistant",
               model: { providerID: "anthropic", id: "claude-haiku-4-5" },
-              content: [{ type: "text", text: opts.discussReplyText ?? "Checked the code. Looks safe." }],
+              content: [{ type: "text", text: customReply ?? opts.discussReplyText ?? "Checked the code. Looks safe." }],
             },
           ]
           return { id: "inbox_scratch" }
         }
-        if (opts.failPrompt) throw new Error("session unavailable")
+        const shouldFail = typeof opts.failPrompt === "function" ? opts.failPrompt(input.sessionID) : opts.failPrompt === true
+        if (shouldFail) throw new Error("session unavailable")
         promptCalls.push(input)
         return { id: "inbox_1" }
       },
@@ -155,11 +166,13 @@ function createMockContext(opts: {
       },
     },
     agent: {
-      get: async ({ agentID }: { agentID: string }) => ({
-        data: agentID === "explore"
-          ? { id: "explore", model: { providerID: "anthropic", id: "claude-haiku-4-5" } }
-          : { id: agentID, model: null },
-      }),
+      get: async ({ agentID }: { agentID: string }) => {
+        const exploreModel =
+          opts.exploreModel === undefined ? { providerID: "anthropic", id: "claude-haiku-4-5" } : opts.exploreModel
+        return {
+          data: agentID === "explore" ? { id: "explore", model: exploreModel } : { id: agentID, model: null },
+        }
+      },
     },
     model: {
       list: async () => [
@@ -172,7 +185,13 @@ function createMockContext(opts: {
     },
     experimental: {
       generate: {
-        text: async () => ({ text: opts.catcherOutput ?? '{"needsAttention": false}' }),
+        text: async (req?: { prompt?: string }) => {
+          const out =
+            typeof opts.catcherOutput === "function"
+              ? opts.catcherOutput(req?.prompt ?? "")
+              : (opts.catcherOutput ?? '{"needsAttention": false}')
+          return { text: out }
+        },
       },
     },
     event: {
@@ -564,6 +583,563 @@ describe("opencode-attention server plugin", () => {
       const snap = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
       expect(snap.open.map((i) => i.id)).toEqual(["dec-1"])
       expect(env.promptCalls).toHaveLength(0)
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("resolveOptions defaults discuss.maxTurns to 6, and stripHeavyVariant / resolveFastModel handle variants", async () => {
+    const defaults = resolveOptions(undefined)
+    expect(defaults.discuss.maxTurns).toBe(6)
+
+    // stripHeavyVariant strips #max / #xhigh / #high and preserves #low / #medium / #minimal / #none
+    for (const heavy of ["max", "xhigh", "high", "HIGH"]) {
+      expect(stripHeavyVariant({ providerID: "anthropic", id: "claude-sonnet-4-5", variant: heavy })).toEqual({
+        providerID: "anthropic",
+        id: "claude-sonnet-4-5",
+      })
+    }
+    for (const light of ["low", "medium", "minimal", "none"]) {
+      expect(stripHeavyVariant({ providerID: "anthropic", id: "claude-sonnet-4-5", variant: light })).toEqual({
+        providerID: "anthropic",
+        id: "claude-sonnet-4-5",
+        variant: light,
+      })
+    }
+
+    const queueDir = makeTempDir()
+
+    // Inheriting from explore agent strips heavy variant
+    const exploreHeavy = createMockContext({
+      queueDir,
+      exploreModel: { providerID: "anthropic", id: "claude-sonnet-4-5", variant: "xhigh" },
+    })
+    expect(await resolveFastModel(exploreHeavy.ctx, undefined, "ses_root")).toEqual({
+      providerID: "anthropic",
+      id: "claude-sonnet-4-5",
+    })
+
+    // Inheriting from explore agent preserves light variant
+    const exploreLight = createMockContext({
+      queueDir,
+      exploreModel: { providerID: "anthropic", id: "claude-sonnet-4-5", variant: "low" },
+    })
+    expect(await resolveFastModel(exploreLight.ctx, undefined, "ses_root")).toEqual({
+      providerID: "anthropic",
+      id: "claude-sonnet-4-5",
+      variant: "low",
+    })
+
+    // Inheriting from session model strips heavy variant and preserves medium
+    const sessionHeavy = createMockContext({
+      queueDir,
+      exploreModel: null,
+      sessions: {
+        ses_heavy: { id: "ses_heavy", model: { providerID: "openai", id: "gpt-5", variant: "max" } },
+        ses_med: { id: "ses_med", model: { providerID: "openai", id: "gpt-5", variant: "medium" } },
+      },
+    })
+    expect(await resolveFastModel(sessionHeavy.ctx, undefined, "ses_heavy")).toEqual({
+      providerID: "openai",
+      id: "gpt-5",
+    })
+    expect(await resolveFastModel(sessionHeavy.ctx, undefined, "ses_med")).toEqual({
+      providerID: "openai",
+      id: "gpt-5",
+      variant: "medium",
+    })
+
+    // Explicit configured discuss.model / idleCatcher.model preserved verbatim (including #max)
+    const explicit = resolveOptions({
+      discuss: { model: "anthropic/claude-opus-4-6#max" },
+      idleCatcher: { model: "openai/gpt-5#max" },
+    })
+    expect(await resolveFastModel(exploreHeavy.ctx, explicit.discuss.model, "ses_root")).toEqual({
+      providerID: "anthropic",
+      id: "claude-opus-4-6",
+      variant: "max",
+    })
+    expect(await resolveFastModel(exploreHeavy.ctx, explicit.idleCatcher.model, "ses_root")).toEqual({
+      providerID: "openai",
+      id: "gpt-5",
+      variant: "max",
+    })
+  })
+
+  test("Explain simply on ack stays silent when acknowledged, while custom DISCUSS chat wakes session", async () => {
+    const queueDir = makeTempDir()
+    const env = createMockContext({
+      queueDir,
+      sessions: { ses_root: { id: "ses_root", title: "Main" } },
+      discussReplyText: "Plain explanation: this only affects local cache.",
+    })
+    const cleanup = await setupAttention(env.ctx)
+
+    try {
+      const post = env.tools.get("attention_post")
+      await post.execute(
+        { id: "ack-explain", kind: "ack", title: "Cache fallback used", plainSummary: "Used local cache." },
+        { sessionID: "ses_root", agent: "build" },
+      )
+      await post.execute(
+        { id: "ack-custom", kind: "ack", title: "Skipped lint step", plainSummary: "Skipped lint in dry run." },
+        { sessionID: "ses_root", agent: "build" },
+      )
+
+      // Explain simply -> Acknowledge stays silent
+      const explainRes = await env.rpcHandlers.sendChat!(
+        { sessionID: "ses_root", itemID: "ack-explain", text: "", explainSimply: true },
+        {},
+      )
+      expect(explainRes.ok).toBe(true)
+      await Bun.sleep(40)
+      const silentAck = await env.rpcHandlers.answer!(
+        { sessionID: "ses_root", itemID: "ack-explain", answer: "Acknowledge", typed: false },
+        {},
+      )
+      expect(silentAck).toEqual({ ok: true, silent: true })
+      expect(env.promptCalls).toHaveLength(0)
+
+      // Custom DISCUSS message -> Acknowledge wakes/steers session
+      const customChatRes = await env.rpcHandlers.sendChat!(
+        { sessionID: "ses_root", itemID: "ack-custom", text: "Does this affect CI checks?" },
+        {},
+      )
+      expect(customChatRes.ok).toBe(true)
+      await Bun.sleep(40)
+      const wakeAck = await env.rpcHandlers.answer!(
+        { sessionID: "ses_root", itemID: "ack-custom", answer: "Acknowledge", typed: false },
+        {},
+      )
+      expect(wakeAck).toEqual({ ok: true, silent: false })
+      expect(env.promptCalls).toHaveLength(1)
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("DISCUSS debounces duplicates, serializes per-item runs, skips queued run if closed, and normalizes close option", async () => {
+    const queueDir = makeTempDir()
+    let activeScratch = 0
+    let maxConcurrentScratch = 0
+    const scratchPrompts: string[] = []
+    let releaseFirst: (() => void) | undefined
+    const firstStarted = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    let firstGateResolve: (() => void) | undefined
+    let firstGate = new Promise<void>((resolve) => {
+      firstGateResolve = resolve
+    })
+
+    const env = createMockContext({
+      queueDir,
+      sessions: { ses_root: { id: "ses_root", title: "Main" } },
+      onScratchPrompt: async (input, scratchIndex) => {
+        activeScratch += 1
+        maxConcurrentScratch = Math.max(maxConcurrentScratch, activeScratch)
+        scratchPrompts.push(input.text)
+        try {
+          if (scratchIndex === 2) {
+            // Simulate a read-only tool call on first serialized run so `checked` is recorded
+            for (const fn of env.hooks["tool.execute.before"] ?? []) {
+              await fn({ sessionID: input.sessionID, tool: "read", input: { path: "package.json" } })
+            }
+            releaseFirst?.()
+            await firstGate
+            return "First reply: verified package.json scripts."
+          }
+          if (scratchIndex === 3) {
+            return "Second reply: follow-up confirmed."
+          }
+          if (scratchIndex === 4) {
+            await firstGate
+            return "In-flight reply before close."
+          }
+          if (scratchIndex === 5) {
+            return [
+              "Staging is ready.",
+              "[attention-close:norm-close] 1) Use staging [Recommended] | quote: go with staging",
+            ].join("\n")
+          }
+          return "Debounced reply."
+        } finally {
+          activeScratch -= 1
+        }
+      },
+    })
+    const cleanup = await setupAttention(env.ctx)
+
+    try {
+      const post = env.tools.get("attention_post")
+
+      // 1. Duplicate debounce within 1500ms
+      await post.execute(
+        { id: "dup-item", title: "Duplicate test", plainSummary: "Test debounce.", options: ["Ok"] },
+        { sessionID: "ses_root", agent: "build" },
+      )
+      const dup1 = await env.rpcHandlers.sendChat!(
+        { sessionID: "ses_root", itemID: "dup-item", text: "Same question twice" },
+        {},
+      )
+      const dup2 = await env.rpcHandlers.sendChat!(
+        { sessionID: "ses_root", itemID: "dup-item", text: "Same question twice" },
+        {},
+      )
+      expect(dup1.ok).toBe(true)
+      expect(dup2.ok).toBe(true)
+      expect(dup2.messageID).toBe(dup1.messageID)
+      await Bun.sleep(40)
+      const dupSnap = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      const dupOwnerMsgs = dupSnap.chat.filter((m) => m.itemID === "dup-item" && m.kind === "you")
+      expect(dupOwnerMsgs).toHaveLength(1)
+      expect(env.createdSessions).toHaveLength(1)
+
+      // 2. Per-item serialization: second waits for first and sees first's reply & checked
+      await post.execute(
+        { id: "serial-item", title: "Serial test", plainSummary: "Test order.", options: ["A", "B"] },
+        { sessionID: "ses_root", agent: "build" },
+      )
+      await env.rpcHandlers.sendChat!(
+        { sessionID: "ses_root", itemID: "serial-item", text: "First question" },
+        {},
+      )
+      await firstStarted
+      await env.rpcHandlers.sendChat!(
+        { sessionID: "ses_root", itemID: "serial-item", text: "Second question" },
+        {},
+      )
+      await Bun.sleep(20)
+      expect(env.createdSessions).toHaveLength(2)
+      expect(maxConcurrentScratch).toBe(1)
+
+      firstGateResolve?.()
+      await Bun.sleep(50)
+      expect(maxConcurrentScratch).toBe(1)
+      expect(env.createdSessions).toHaveLength(3)
+      expect(scratchPrompts[2]).toContain("First reply: verified package.json scripts.")
+      expect(scratchPrompts[2]).toContain("package.json")
+
+      // 3. Item closes while second message is queued -> second fails cleanly without spawning a scratch session
+      firstGate = new Promise<void>((resolve) => {
+        firstGateResolve = resolve
+      })
+      await post.execute(
+        { id: "close-while-queued", title: "Close queued", plainSummary: "Test close.", options: ["Yes", "No"] },
+        { sessionID: "ses_root", agent: "build" },
+      )
+      await env.rpcHandlers.sendChat!(
+        { sessionID: "ses_root", itemID: "close-while-queued", text: "Queued first" },
+        {},
+      )
+      await Bun.sleep(15)
+      const queuedSecond = await env.rpcHandlers.sendChat!(
+        { sessionID: "ses_root", itemID: "close-while-queued", text: "Queued second" },
+        {},
+      )
+      await env.rpcHandlers.dismiss!({ sessionID: "ses_root", itemID: "close-while-queued", reason: "No longer needed" }, {})
+      firstGateResolve?.()
+      await Bun.sleep(50)
+      // Still only 4 scratch sessions total (scratch #4 ran for "Queued first"; none spawned for "Queued second")
+      expect(env.createdSessions).toHaveLength(4)
+      const closedSnap = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      const secondMsg = closedSnap.chat.find((m) => m.id === queuedSecond.messageID)
+      expect(secondMsg?.kind === "you" && secondMsg.status).toBe("failed")
+      expect(secondMsg?.kind === "you" && secondMsg.reason).toBe("This item is no longer open.")
+
+      // 4. scheduleCloseFromChat normalizes '1) Use staging [Recommended]' to 'Use staging'
+      await post.execute(
+        { id: "norm-close", title: "Pick env", plainSummary: "Choose target.", options: ["Use staging", "Use prod"] },
+        { sessionID: "ses_root", agent: "build" },
+      )
+      await env.rpcHandlers.sendChat!(
+        { sessionID: "ses_root", itemID: "norm-close", text: "Let us go with staging" },
+        {},
+      )
+      await Bun.sleep(40)
+      const normSnap = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      expect(normSnap.pendingClose?.decision).toBe("Use staging")
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("Idle Reconciler auto-withdraws resolved items, protects freshly posted items, normalizes ack capture, and parseReconcileResponse enforces allowNewCapture", async () => {
+    // Unit test parseReconcileResponse: suppresses capture when allowNewCapture is false while honoring valid withdraws
+    const parsed = parseReconcileResponse(
+      JSON.stringify({
+        withdraw: [
+          { id: "open-1", reason: "Resolved in chat" },
+          { id: "nonexistent-id", reason: "Should be ignored" },
+        ],
+        capture: {
+          kind: "decision",
+          id: "extra-item",
+          title: "Should be suppressed",
+          plainSummary: "Suppressed when allowNewCapture is false.",
+          options: ["A", "B"],
+        },
+      }),
+      new Set(["open-1"]),
+      false,
+    )
+    expect(parsed.withdraw).toEqual([{ id: "open-1", reason: "Resolved in chat" }])
+    expect(parsed.capture).toBeUndefined()
+
+    // Integration test: auto-withdraw old item even when new item posted in same turn, never withdraw new item, ignore unknown IDs
+    const queueDir = makeTempDir()
+    let reconcileMode: "withdraw" | "ack-capture" = "withdraw"
+    const env = createMockContext({
+      queueDir,
+      idleCatcherEnabled: true,
+      sessions: { ses_root: { id: "ses_root", title: "Main" } },
+      sessionContexts: {
+        ses_root: [
+          { id: "msg_u_1", type: "user", text: "Go ahead and use PostgreSQL for the old question." },
+          {
+            id: "msg_a_1",
+            type: "assistant",
+            content: [
+              {
+                type: "text",
+                text: "Got it, using PostgreSQL as requested. I also posted a new item for the deployment window.",
+              },
+            ],
+          },
+        ],
+      },
+      catcherOutput: () =>
+        reconcileMode === "withdraw"
+          ? JSON.stringify({
+              withdraw: [
+                { id: "old-db", reason: "User chose PostgreSQL in chat" },
+                { id: "fresh-deploy", reason: "Must never withdraw freshly posted item" },
+                { id: "unknown-item", reason: "Invalid ID" },
+              ],
+              capture: {
+                kind: "decision",
+                id: "ignored-capture",
+                title: "Ignored because item posted in turn",
+                plainSummary: "Should not be captured.",
+                options: ["Yes"],
+              },
+            })
+          : JSON.stringify({
+              withdraw: [],
+              capture: {
+                kind: "ack",
+                urgency: "normal",
+                id: "offline-fallback",
+                title: "Used cached fixtures offline",
+                plainSummary: "Network was disabled so cached fixtures were used instead.",
+                options: ["OK", "Retry", "Skip"],
+                recommended: 1,
+              },
+            }),
+    })
+    const cleanup = await setupAttention(env.ctx)
+
+    try {
+      const post = env.tools.get("attention_post")
+      const idleHook = env.hooks["session.experimental.idle"]![0]!
+
+      // Post old-db in an earlier turn and flush turn tracking
+      await post.execute(
+        { id: "old-db", kind: "decision", title: "Which DB?", plainSummary: "Pick DB.", options: ["PostgreSQL", "SQLite"] },
+        { sessionID: "ses_root", agent: "build" },
+      )
+      // Simulate end of earlier turn (no assistant message yet? already has msg_a_1 so clear by using a fresh msg_a_2 below)
+      env.sessionContexts.ses_root = []
+      await idleHook({ sessionID: "ses_root", background: [] })
+
+      // Turn 2: post fresh-deploy AND user/assistant resolved old-db in chat
+      await post.execute(
+        { id: "fresh-deploy", kind: "approval", title: "Deploy window?", plainSummary: "Pick time.", options: ["Now", "Later"] },
+        { sessionID: "ses_root", agent: "build" },
+      )
+      env.sessionContexts.ses_root = [
+        { id: "msg_u_2", type: "user", text: "Use PostgreSQL for old-db." },
+        {
+          id: "msg_a_2",
+          type: "assistant",
+          content: [{ type: "text", text: "Acknowledged PostgreSQL choice and posted the deploy window question." }],
+        },
+      ]
+      await idleHook({ sessionID: "ses_root", background: [] })
+
+      const snap1 = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      expect(snap1.open.map((i) => i.id)).toEqual(["fresh-deploy"])
+      const withdrawn = JSON.parse(readFileSync(join(queueDir, "ses_root", "old-db.json"), "utf8"))
+      expect(withdrawn.status).toBe("withdrawn")
+      expect(withdrawn.withdrawnReason).toBe("User chose PostgreSQL in chat")
+      expect(
+        env.rpcEvents.some(
+          (e) => e.type === "changed" && e.data?.reason === "withdrawn" && e.data?.itemID === "old-db",
+        ),
+      ).toBe(true)
+
+      // Turn 3: capture missed kind: 'ack' item with options normalized to ['Acknowledge']
+      reconcileMode = "ack-capture"
+      env.sessionContexts.ses_root = [
+        {
+          id: "msg_a_3",
+          type: "assistant",
+          content: [
+            {
+              type: "text",
+              text: "Note: network access was unavailable during verification, so I fell back to cached fixtures instead of live endpoints.",
+            },
+          ],
+        },
+      ]
+      await idleHook({ sessionID: "ses_root", background: [] })
+
+      const snap2 = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      const ackItem = snap2.open.find((i) => i.id === "offline-fallback")
+      expect(ackItem).toBeDefined()
+      expect(ackItem?.kind).toBe("ack")
+      expect(ackItem?.options).toEqual(["Acknowledge"])
+      expect(ackItem?.recommended).toBeUndefined()
+      expect(ackItem?.autoCaptured).toBe(true)
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("redacts secrets in persisted files, answer log, snapshot, and chat sent card while delivering unredacted token live", async () => {
+    const queueDir = makeTempDir()
+    const env = createMockContext({
+      queueDir,
+      sessions: { ses_root: { id: "ses_root", title: "Main" } },
+    })
+    const cleanup = await setupAttention(env.ctx)
+
+    try {
+      const secret = "sk-live-secret1234567890ab"
+      await env.tools.get("attention_post").execute(
+        { id: "provide-token", kind: "action", title: "Provide API token", plainSummary: "Paste token to continue.", options: [] },
+        { sessionID: "ses_root", agent: "build" },
+      )
+
+      const res = await env.rpcHandlers.answer!(
+        { sessionID: "ses_root", itemID: "provide-token", answer: `Use ${secret}`, typed: true },
+        {},
+      )
+      expect(res).toEqual({ ok: true, silent: false })
+
+      // Live delivery to session receives the UNREDACTED token
+      expect(env.promptCalls).toHaveLength(1)
+      expect(env.promptCalls[0]?.text).toContain(secret)
+
+      // answers-log.jsonl redacts both answer and custom
+      const logLines = readFileSync(join(queueDir, ANSWER_LOG), "utf8").trim().split("\n")
+      const logRec = JSON.parse(logLines[0]!)
+      expect(logRec.answer).toContain("[REDACTED]")
+      expect(logRec.answer).not.toContain(secret)
+      expect(logRec.custom).toContain("[REDACTED]")
+      expect(logRec.custom).not.toContain(secret)
+
+      // Persisted <item>.json is redacted
+      const itemFile = JSON.parse(readFileSync(join(queueDir, "ses_root", "provide-token.json"), "utf8"))
+      expect(itemFile.answer).toContain("[REDACTED]")
+      expect(itemFile.answer).not.toContain(secret)
+
+      // Snapshot closed[0].answer is redacted
+      const snap = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      expect(snap.closed[0]?.answer).toContain("[REDACTED]")
+      expect(snap.closed[0]?.answer).not.toContain(secret)
+
+      // Persisted _chat.json sent card is redacted
+      const chatFile = JSON.parse(readFileSync(join(queueDir, "ses_root", "_chat.json"), "utf8"))
+      const sentCard = chatFile.messages.find((m: any) => m.kind === "sent" && m.itemID === "provide-token")
+      expect(sentCard?.text).toContain("[REDACTED]")
+      expect(sentCard?.text).not.toContain(secret)
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("routes subagent answers to root on main delegation and falls back to root when child session fails", async () => {
+    const queueDir = makeTempDir()
+    const failingSessions = new Set<string>()
+    const env = createMockContext({
+      queueDir,
+      failPrompt: (sid) => failingSessions.has(sid),
+      sessions: {
+        ses_root: { id: "ses_root", title: "Orchestrator" },
+        ses_child: { id: "ses_child", parentID: "ses_root", agent: "explore" },
+      },
+      discussReplyText: "Understood, forwarding to the orchestrator.",
+    })
+    const cleanup = await setupAttention(env.ctx)
+
+    try {
+      const post = env.tools.get("attention_post")
+
+      // 1. Direct answer delegating to main agent
+      await post.execute(
+        { id: "child-del-1", kind: "decision", title: "Pick approach", plainSummary: "Choose one.", options: ["A", "B"] },
+        { sessionID: "ses_child", agent: "explore" },
+      )
+      const del1 = await env.rpcHandlers.answer!(
+        { sessionID: "ses_root", itemID: "child-del-1", answer: "Let the main agent decide", typed: true },
+        {},
+      )
+      expect(del1).toEqual({ ok: true, silent: false })
+      expect(env.promptCalls[0]?.sessionID).toBe("ses_root")
+      const del1Lines = env.promptCalls[0]!.text.split("\n")
+      expect(del1Lines[0]).toBe("[attention:child-del-1] Let the main agent decide")
+      expect(del1Lines[1]).toBe("[from subagent: explore]")
+
+      // 2. Owner DISCUSS message mentioning orchestrator routes answer to root
+      await post.execute(
+        { id: "child-del-2", kind: "decision", title: "Schema change?", plainSummary: "Confirm schema.", options: ["Proceed", "Hold"] },
+        { sessionID: "ses_child", agent: "explore" },
+      )
+      await env.rpcHandlers.sendChat!(
+        { sessionID: "ses_root", itemID: "child-del-2", text: "Please hand this to the orchestrator" },
+        {},
+      )
+      await Bun.sleep(40)
+      const del2 = await env.rpcHandlers.answer!(
+        { sessionID: "ses_root", itemID: "child-del-2", answer: "Proceed", typed: false },
+        {},
+      )
+      expect(del2).toEqual({ ok: true, silent: false })
+      expect(env.promptCalls[1]?.sessionID).toBe("ses_root")
+      const del2Lines = env.promptCalls[1]!.text.split("\n")
+      expect(del2Lines[0]).toBe("[attention:child-del-2] Proceed")
+      expect(del2Lines[1]).toBe("[from subagent: explore]")
+
+      // 3. Child session prompt throws -> falls back to ses_root with [from subagent: explore]
+      failingSessions.add("ses_child")
+      await post.execute(
+        { id: "child-fb", kind: "decision", title: "Keep helper?", plainSummary: "Unused helper.", options: ["Keep", "Drop"] },
+        { sessionID: "ses_child", agent: "explore" },
+      )
+      const fbRes = await env.rpcHandlers.answer!(
+        { sessionID: "ses_root", itemID: "child-fb", answer: "Keep", typed: false },
+        {},
+      )
+      expect(fbRes).toEqual({ ok: true, silent: false })
+      expect(env.promptCalls[2]?.sessionID).toBe("ses_root")
+      const fbLines = env.promptCalls[2]!.text.split("\n")
+      expect(fbLines[0]).toBe("[attention:child-fb] Keep")
+      expect(fbLines[1]).toBe("[from subagent: explore]")
+
+      // 4. Both child and root fail -> rolls back item to open
+      failingSessions.add("ses_root")
+      await post.execute(
+        { id: "child-both-fail", kind: "decision", title: "Retry?", plainSummary: "Both fail.", options: ["Yes"] },
+        { sessionID: "ses_child", agent: "explore" },
+      )
+      const bothFail = await env.rpcHandlers.answer!(
+        { sessionID: "ses_root", itemID: "child-both-fail", answer: "Yes", typed: false },
+        {},
+      )
+      expect(bothFail.ok).toBe(false)
+      const snap = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      expect(snap.open.map((i) => i.id)).toEqual(["child-both-fail"])
     } finally {
       await cleanup()
     }

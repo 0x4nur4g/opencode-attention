@@ -224,10 +224,22 @@ export const isRiskyOption = (option: string): boolean =>
 export const isRiskyItem = (item: Pick<QueueItem, "kind" | "reversible">): boolean =>
   item.kind === "approval" || item.reversible === false
 
-export const isPlainAckAnswer = (item: QueueItem, answer: string, typed: boolean, hasChat: boolean): boolean => {
-  if (item.kind !== "ack" || typed || hasChat) return false
+export const isPlainAckAnswer = (
+  item: QueueItem,
+  answer: string,
+  typed: boolean,
+  hasCustomUserChat: boolean,
+): boolean => {
+  if (item.kind !== "ack" || typed || hasCustomUserChat) return false
   const norm = answer.trim().toLowerCase()
-  return norm === "acknowledge" || norm === "acknowledged" || norm === "ok" || norm === "got it" || norm === "noted"
+  if (!norm) return false
+  return (
+    norm.startsWith("acknowledge") ||
+    norm === "ok" ||
+    norm === "got it" ||
+    norm === "noted" ||
+    item.options.some((o) => o.trim().toLowerCase() === norm)
+  )
 }
 
 export interface DeliveryPolicy {
@@ -238,24 +250,29 @@ export interface DeliveryPolicy {
 
 /**
  * Decides how an answer reaches the owning OpenCode session:
- * - Plain acknowledgment on a `kind: "ack"` item (no custom comment, no chat): records silently (`resume: false`, `delivery: "queue"`).
- * - Any user comment/override, chat close, blocking item, approval, or action: steers immediately and wakes if idle (`delivery: "steer"`, `resume: true`).
+ * - Plain acknowledgment on a `kind: "ack"` item (no custom comment, no custom user chat): records silently (`resume: false`, `delivery: "queue"`).
+ * - Any user comment/override, custom user chat, blocking item, approval, or action: steers immediately and wakes if idle (`delivery: "steer"`, `resume: true`).
  * - Non-blocking normal/low decision: queues cleanly (`delivery: "queue"`, `resume: true`) so an active tool step finishes cleanly.
  */
 export function deliveryForAnswer(
   item: QueueItem,
   answer: string,
   typed: boolean,
-  hasChat: boolean,
+  hasCustomUserChat: boolean,
 ): DeliveryPolicy {
-  if (isPlainAckAnswer(item, answer, typed, hasChat)) {
+  if (isPlainAckAnswer(item, answer, typed, hasCustomUserChat)) {
     return { delivery: "queue", resume: false, silentAck: true }
   }
-  if (typed || hasChat || item.urgency === "blocking" || item.kind === "approval" || item.kind === "action") {
+  if (typed || hasCustomUserChat || item.urgency === "blocking" || item.kind === "approval" || item.kind === "action") {
     return { delivery: "steer", resume: true, silentAck: false }
   }
   return { delivery: "queue", resume: true, silentAck: false }
 }
+
+const SECRET_PATTERN =
+  /(?<![A-Za-z0-9])(?:vigil_[A-Za-z0-9_-]{12,}|sdp_[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[0-9A-Za-z-]{12,}|AKIA[0-9A-Z]{16}(?![0-9A-Z])|(?:Bearer|bearer|BEARER) [A-Za-z0-9._~+/=-]{16,})/g
+
+export const redactSecrets = (text: string): string => text.replace(SECRET_PATTERN, "[REDACTED]")
 
 export const attentionTag = (id: string, answer: string): string => `[attention:${id}] ${answer}`
 

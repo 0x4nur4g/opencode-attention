@@ -33,6 +33,53 @@ describe("checkReadOnlyTool", () => {
     }
   })
 
+  test("blocks OpenCode and CLI credential config files across read, grep, glob, and shell", () => {
+    const configSecretPaths = [
+      "opencode.json",
+      "opencode.jsonc",
+      "auth.json",
+      "hosts.yml",
+      "service.json",
+      "~/.config/opencode/opencode.json",
+      "~/.config/opencode/opencode.jsonc",
+      "~/.local/share/opencode/auth.json",
+      "~/.config/gh/hosts.yml",
+      "~/.config/opencode/service.json",
+    ]
+
+    for (const path of configSecretPaths) {
+      expect(checkReadOnlyTool("read", { path }).allow).toBe(false)
+      expect(checkReadOnlyTool("grep", { path, pattern: "key" }).allow).toBe(false)
+      expect(checkReadOnlyTool("grep", { include: path, pattern: "key" }).allow).toBe(false)
+      expect(checkReadOnlyTool("glob", { pattern: path }).allow).toBe(false)
+    }
+
+    const shellCommands = [
+      "cat ~/.config/opencode/opencode.json",
+      "cat ~/.config/opencode/opencode.jsonc",
+      "cat ~/.local/share/opencode/auth.json",
+      "cat ~/.config/gh/hosts.yml",
+      "cat ~/.config/opencode/service.json",
+      "rg key opencode.json",
+    ]
+
+    for (const command of shellCommands) {
+      expect(checkReadOnlyTool("shell", { command }).allow).toBe(false)
+    }
+  })
+
+  test("allows normal non-secret files across read, grep, glob, and shell", () => {
+    const normalFiles = ["package.json", "tsconfig.json", "src/service.ts"]
+
+    for (const path of normalFiles) {
+      expect(checkReadOnlyTool("read", { path }).allow).toBe(true)
+      expect(checkReadOnlyTool("grep", { path, pattern: "export" }).allow).toBe(true)
+      expect(checkReadOnlyTool("grep", { include: path, pattern: "export" }).allow).toBe(true)
+      expect(checkReadOnlyTool("glob", { pattern: path }).allow).toBe(true)
+      expect(checkReadOnlyTool("shell", { command: `cat ${path}` }).allow).toBe(true)
+    }
+  })
+
   test("blocks tools that can mutate state or send work to the main session", () => {
     for (const tool of ["write", "edit", "apply_patch", "subagent", "attention_post"]) {
       expect(checkReadOnlyTool(tool, {}).allow).toBe(false)
@@ -150,6 +197,25 @@ describe("checkReadOnlyShell", () => {
 
     for (const command of commands) {
       expect(checkReadOnlyShell(command).allow).toBe(false)
+    }
+  })
+
+  test("blocks shell commands targeting OpenCode and CLI credential config files", () => {
+    const blockedCommands = [
+      "cat ~/.config/opencode/opencode.json",
+      "cat ~/.config/opencode/opencode.jsonc",
+      "cat ~/.local/share/opencode/auth.json",
+      "cat ~/.config/gh/hosts.yml",
+      "cat ~/.config/opencode/service.json",
+      "rg key opencode.json",
+    ]
+
+    for (const command of blockedCommands) {
+      expect(checkReadOnlyShell(command).allow).toBe(false)
+    }
+
+    for (const file of ["package.json", "tsconfig.json", "src/service.ts"]) {
+      expect(checkReadOnlyShell(`cat ${file}`).allow).toBe(true)
     }
   })
 })

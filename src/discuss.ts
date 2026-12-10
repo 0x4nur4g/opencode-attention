@@ -101,6 +101,16 @@ export async function getRecentAssistantReplies(
   }
 }
 
+const HEAVY_VARIANTS = new Set(["max", "xhigh", "high"])
+
+export function stripHeavyVariant(spec: ModelSpec): ModelSpec {
+  const variant = spec.variant?.trim()
+  if (!variant || HEAVY_VARIANTS.has(variant.toLowerCase())) {
+    return { providerID: spec.providerID, id: spec.id }
+  }
+  return { providerID: spec.providerID, id: spec.id, variant }
+}
+
 /**
  * Picks a reliable fast model for DISCUSS and the Idle Attention Catcher:
  * 1. Explicit plugin config (`discuss.model` / `idleCatcher.model`)
@@ -120,11 +130,11 @@ export async function resolveFastModel(
     const res = await ctx.agent.get({ agentID: "explore" })
     const agent = (res as { data?: { model?: ModelSpec | null } })?.data ?? (res as unknown as { model?: ModelSpec | null })
     if (agent?.model?.providerID && agent?.model?.id) {
-      return {
+      return stripHeavyVariant({
         providerID: agent.model.providerID,
         id: agent.model.id,
         ...(agent.model.variant ? { variant: agent.model.variant } : {}),
-      }
+      })
     }
   } catch {
     // fall through
@@ -135,11 +145,11 @@ export async function resolveFastModel(
     try {
       const info = await ctx.session.get({ sessionID })
       if (info.model?.providerID && info.model?.id) {
-        return {
+        return stripHeavyVariant({
           providerID: info.model.providerID,
           id: info.model.id,
           ...(info.model.variant ? { variant: info.model.variant } : {}),
-        }
+        })
       }
     } catch {
       // fall through
@@ -149,11 +159,11 @@ export async function resolveFastModel(
       for (let i = messages.length - 1; i >= 0; i -= 1) {
         const m = messages[i]
         if (m?.type === "assistant" && m.model?.providerID && m.model?.id) {
-          return {
+          return stripHeavyVariant({
             providerID: m.model.providerID,
             id: m.model.id,
             ...(m.model.variant ? { variant: m.model.variant } : {}),
-          }
+          })
         }
       }
     } catch {
@@ -164,8 +174,14 @@ export async function resolveFastModel(
   // 3. Final fallback: OpenCode's configured default model
   try {
     const def = await ctx.model.default()
-    const d = (def as { data?: { providerID?: string; id?: string } | null })?.data
-    if (d?.providerID && d?.id) return { providerID: d.providerID, id: d.id }
+    const d = (def as { data?: { providerID?: string; id?: string; variant?: string } | null })?.data
+    if (d?.providerID && d?.id) {
+      return stripHeavyVariant({
+        providerID: d.providerID,
+        id: d.id,
+        ...(d.variant ? { variant: d.variant } : {}),
+      })
+    }
   } catch {
     // ignore
   }

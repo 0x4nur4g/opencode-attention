@@ -408,4 +408,63 @@ describe("TUI attention focus return", () => {
       h.dispose()
     }
   })
+
+  test("renders universal [D] Dismiss button on a normal non-auto-captured open item", async () => {
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "normal-1", title: "Normal decision" })],
+      hostPaneFocusLeftMode: "full",
+    })
+    try {
+      const frame = h.tr.captureCharFrame()
+      expect(frame).toContain("[D] Dismiss")
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("running attention.dismiss dismisses a normal open item and returns focus to normal chat when it is the last item", async () => {
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "dismiss-last", title: "Dismissable decision" })],
+      hostPaneFocusLeftMode: "full",
+    })
+    try {
+      await h.clickInPanel()
+      expect(h.panelFocused).toBe(true)
+      expect(h.chatInput.focused).toBe(false)
+
+      h.runPanelCommand("attention.dismiss")
+      await Bun.sleep(60)
+      await h.tr.renderOnce()
+
+      expect(h.openItems).toHaveLength(0)
+      expect(h.dispatched).toContain("pane.focus.left")
+      expect(h.panelFocused).toBe(false)
+      expect(h.chatInput.focused).toBe(true)
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("returns focus to normal chat when the last open item is auto-withdrawn via server event while focused in panel", async () => {
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "withdraw-last", title: "Withdrawn item" })],
+      hostPaneFocusLeftMode: "full",
+    })
+    try {
+      await h.clickInPanel()
+      expect(h.panelFocused).toBe(true)
+      expect(h.chatInput.focused).toBe(false)
+
+      h.setOpenItems([])
+      h.emitChanged({ sessionID: "s1", reason: "withdrawn", itemID: "withdraw-last" })
+      await Bun.sleep(60)
+      await h.tr.renderOnce()
+
+      expect(h.dispatched).toContain("pane.focus.left")
+      expect(h.panelFocused).toBe(false)
+      expect(h.chatInput.focused).toBe(true)
+    } finally {
+      h.dispose()
+    }
+  })
 })

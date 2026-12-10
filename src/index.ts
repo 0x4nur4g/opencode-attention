@@ -4,6 +4,7 @@ import { parseModelSpec } from "./types.js"
 import {
   applyItemUpdate,
   deliveryForAnswer,
+  redactSecrets,
   validateNewItem,
 } from "./queue.js"
 import {
@@ -14,6 +15,7 @@ import {
   EXPLAIN_SIMPLY_USER_TEXT,
   isTalk,
   messageId,
+  normalizeOptionMatch,
   protocolText,
   verifyOwnerQuote,
 } from "./chat.js"
@@ -21,7 +23,15 @@ import { checkReadOnlyTool, isToolAllowedInDiscussSchema } from "./guard.js"
 import { AttentionRpc } from "./rpc.js"
 import { AttentionStore, resolveQueueDir } from "./store.js"
 import { DiscussRunner } from "./discuss.js"
-import { detectMissedAttention } from "./catcher.js"
+import { reconcileOnIdle } from "./catcher.js"
+
+const MAIN_DELEGATION_RE = /\b(main\s+(agent|model|session)|orchestrator)\b/i
+
+function formatSubagentForRoot(messageText: string, originAgent?: string): string {
+  const tag = `[from subagent: ${originAgent ?? "subagent"}]`
+  const nl = messageText.indexOf("\n")
+  return nl === -1 ? `${messageText}\n${tag}` : `${messageText.slice(0, nl)}\n${tag}${messageText.slice(nl)}`
+}
 
 type ServerContext = Parameters<Plugin.Plugin["setup"]>[0]
 
@@ -33,7 +43,7 @@ export function resolveOptions(raw: Record<string, unknown> | undefined): Resolv
     notifyOnArrival: opts.notifyOnArrival !== false,
     discuss: {
       model: parseModelSpec(opts.discuss?.model),
-      maxTurns: typeof opts.discuss?.maxTurns === "number" && opts.discuss.maxTurns >= 1 ? Math.min(opts.discuss.maxTurns, 30) : 12,
+      maxTurns: typeof opts.discuss?.maxTurns === "number" && opts.discuss.maxTurns >= 1 ? Math.min(opts.discuss.maxTurns, 30) : 6,
       timeoutMs: typeof opts.discuss?.timeoutMs === "number" && opts.discuss.timeoutMs >= 10_000 ? opts.discuss.timeoutMs : 180_000,
     },
     idleCatcher: {
@@ -54,8 +64,9 @@ export async function setupAttention(ctx: ServerContext) {
   const liveActivityByRoot = new Map<string, Record<string, string>>()
   const inFlightAnswer = new Set<string>()
   const inFlightChat = new Set<string>()
+  const discussChainByItem = new Map<string, Promise<void>>()
   const recoveredRoots = new Set<string>()
-  const postedInTurn = new Set<string>() // sessionIDs that already called attention_post since last idle
+  const postedIdsInTurn = new Map<string, Set<string>>() // sessionID -> item IDs posted via attention_post since last idle
   const caughtMessageIds = new Set<string>() // assistantMessageIDs already evaluated by idle catcher
   const rootCache = new Map<string, string>()
 
@@ -167,7 +178,9 @@ export async function setupAttention(ctx: ServerContext) {
 
       const thread = chatOf(store.getChat(input.rootID), item.id)
       const talkCount = thread.filter(isTalk).length
-      const policy = deliveryForAnswer(item, input.answerText, input.typed, talkCount > 0)
+      const hasCustomUserChat = thread.some((m) => m.kind === "you" && m.text.trim() !== EXPLAIN_SIMPLY_USER_TEXT)
+      const policy = deliveryForAnswer(item, input.answerText, input.typed, hasCustomUserChat)
+      const redactedAnswer = redactSecrets(input.answerText)
       const now = Date.now()
       const answeredAt = new Date(now).toISOString()
 
@@ -175,7 +188,7 @@ export async function setupAttention(ctx: ServerContext) {
       const updated: QueueItem = {
         ...item,
         status: "answered",
-        answer: input.answerText,
+        answer: redactedAnswer,
         answeredAt,
         updatedAt: now,
         ...(input.fromChat ? { closedFromChat: true } : {}),
@@ -183,15 +196,21 @@ export async function setupAttention(ctx: ServerContext) {
       }
       store.putItem(updated)
 
+      let deliveredSessionID = item.sessionID
+
       // Plain acks stay completely out of the session inbox (so OpenCode never drains them into a spurious turn);
       // instead they are surfaced in the context hook on the session's next real turn.
       if (!policy.silentAck) {
         const messageText = buildSessionMessage(item, input.answerText, thread, input.context ?? "")
+        const isSubagentItem = item.sessionID !== item.rootSessionID
+        const latestOwnerText = [...thread].reverse().find((m) => m.kind === "you")?.text ?? ""
+        const delegateToMain =
+          isSubagentItem && (MAIN_DELEGATION_RE.test(input.answerText) || MAIN_DELEGATION_RE.test(latestOwnerText))
 
-        try {
-          await ctx.session.prompt({
-            sessionID: item.sessionID,
-            text: messageText,
+        const sendPrompt = (sessionID: string, text: string) =>
+          ctx.session.prompt({
+            sessionID,
+            text,
             delivery: policy.delivery,
             resume: policy.resume,
             metadata: {
@@ -200,6 +219,20 @@ export async function setupAttention(ctx: ServerContext) {
               attentionClosedFromChat: input.fromChat,
             },
           })
+
+        try {
+          if (delegateToMain) {
+            await sendPrompt(item.rootSessionID, formatSubagentForRoot(messageText, item.originAgent))
+            deliveredSessionID = item.rootSessionID
+          } else {
+            try {
+              await sendPrompt(item.sessionID, messageText)
+            } catch (childErr) {
+              if (!isSubagentItem) throw childErr
+              await sendPrompt(item.rootSessionID, formatSubagentForRoot(messageText, item.originAgent))
+              deliveredSessionID = item.rootSessionID
+            }
+          }
         } catch (err) {
           const reason = err instanceof Error ? err.message : String(err)
           // Roll back item to open so the user never loses their pending decision
@@ -215,8 +248,8 @@ export async function setupAttention(ctx: ServerContext) {
             title: item.title,
             plainSummary: item.plainSummary,
             options: item.options,
-            answer: input.answerText,
-            ...(input.typed ? { custom: input.answerText } : {}),
+            answer: redactedAnswer,
+            ...(input.typed ? { custom: redactedAnswer } : {}),
             sent: false,
             rolledBack: true,
             reason,
@@ -230,7 +263,7 @@ export async function setupAttention(ctx: ServerContext) {
 
       store.appendAnswerLog({
         ts: answeredAt,
-        sessionID: item.sessionID,
+        sessionID: deliveredSessionID,
         rootSessionID: item.rootSessionID,
         cwd: ctx.location.directory,
         id: item.id,
@@ -239,8 +272,8 @@ export async function setupAttention(ctx: ServerContext) {
         title: item.title,
         plainSummary: item.plainSummary,
         options: item.options,
-        answer: input.answerText,
-        ...(input.typed ? { custom: input.answerText } : {}),
+        answer: redactedAnswer,
+        ...(input.typed ? { custom: redactedAnswer } : {}),
         sent: true,
         ...(policy.silentAck ? { silentAck: true } : {}),
         ...(input.fromChat ? { closedFromChat: true } : {}),
@@ -254,7 +287,7 @@ export async function setupAttention(ctx: ServerContext) {
           kind: "sent",
           itemID: item.id,
           title: item.title,
-          text: input.answerText,
+          text: redactedAnswer,
           at: now,
           count: talkCount,
           ...(policy.silentAck ? { silent: true } : {}),
@@ -273,10 +306,11 @@ export async function setupAttention(ctx: ServerContext) {
     clearPendingClose(rootID)
     const now = Date.now()
     const token = messageId(now)
+    const normalized = normalizeOptionMatch(item.options, decision)
     pendingCloseByRoot.set(rootID, {
       token,
       itemID: item.id,
-      decision,
+      decision: normalized.answer,
       context,
       dueAt: now + CLOSE_WAIT_MS,
     })
@@ -288,17 +322,30 @@ export async function setupAttention(ctx: ServerContext) {
       clearPendingClose(rootID)
       const latest = store.getItem(rootID, item.id)
       if (!latest || latest.status !== "open") return
-      const matchedOpt = latest.options.find((o) => o.trim().toLowerCase() === decision.trim().toLowerCase())
+      const matched = normalizeOptionMatch(latest.options, cur.decision)
       void deliverAnswer({
         rootID,
         itemID: latest.id,
-        answerText: matchedOpt ?? decision,
-        typed: matchedOpt === undefined,
+        answerText: matched.answer,
+        typed: matched.matchedOption === undefined,
         fromChat: true,
         context,
       })
     }, CLOSE_WAIT_MS)
     closeTimersByRoot.set(rootID, timer)
+  }
+
+  function enqueueDiscuss(rootID: string, itemID: string, ownerMessageID: string): Promise<void> {
+    const key = `${rootID}:${itemID}`
+    const prev = discussChainByItem.get(key) ?? Promise.resolve()
+    const next = prev
+      .catch(() => undefined)
+      .then(() => runDiscussForOwner(rootID, ownerMessageID))
+      .finally(() => {
+        if (discussChainByItem.get(key) === next) discussChainByItem.delete(key)
+      })
+    discussChainByItem.set(key, next)
+    return next
   }
 
   async function runDiscussForOwner(rootID: string, ownerMessageID: string): Promise<void> {
@@ -320,7 +367,9 @@ export async function setupAttention(ctx: ServerContext) {
         return
       }
 
-      const earlierThread = all.slice(0, idx).filter((m) => m.itemID === item.id)
+      const earlierThread = all.filter(
+        (m, i) => m.itemID === item.id && m.id !== ownerMessageID && (m.kind !== "you" || i < idx || m.status === "answered"),
+      )
       const siblingTitles = store
         .listOpen(rootID)
         .filter((other) => other.id !== item.id)
@@ -407,8 +456,11 @@ export async function setupAttention(ctx: ServerContext) {
       const { rootID } = await resolveRootSession(sessionID)
       if (!recoveredRoots.has(rootID)) {
         recoveredRoots.add(rootID)
-        for (const waitingID of store.recoverChatOnReload(rootID)) {
-          void runDiscussForOwner(rootID, waitingID).catch(() => undefined)
+        const waitingIDs = store.recoverChatOnReload(rootID)
+        const chat = store.getChat(rootID)
+        for (const waitingID of waitingIDs) {
+          const msg = chat.find((m) => m.id === waitingID)
+          if (msg) void enqueueDiscuss(rootID, msg.itemID, waitingID).catch(() => undefined)
         }
       }
       const snap: SessionSnapshot = {
@@ -500,6 +552,13 @@ export async function setupAttention(ctx: ServerContext) {
       if (!item || item.status !== "open") return { ok: false, error: "Item is not open." }
 
       const now = Date.now()
+      const lastYou = [...chatOf(store.getChat(rootID), item.id)].reverse().find((m) => m.kind === "you")
+      if (lastYou && lastYou.status !== "failed" && lastYou.text === text && now - lastYou.at < 1500) {
+        return { ok: true, messageID: lastYou.id }
+      }
+      if (clearPendingClose(rootID, item.id)) {
+        void emitChanged({ sessionID: rootID, reason: "closing", itemID: item.id })
+      }
       const msg: ChatMessage = {
         id: messageId(now),
         kind: "you",
@@ -509,15 +568,17 @@ export async function setupAttention(ctx: ServerContext) {
         status: "queued",
       }
       updateChatList(rootID, (list) => [...list, msg])
-      void runDiscussForOwner(rootID, msg.id).catch(() => undefined)
+      void enqueueDiscuss(rootID, item.id, msg.id).catch(() => undefined)
       return { ok: true, messageID: msg.id }
     },
 
     retryChat: async (rawInput) => {
       const { sessionID, messageID } = rawInput as { sessionID: string; messageID: string }
       const { rootID } = await resolveRootSession(sessionID)
+      const owner = store.getChat(rootID).find((m) => m.id === messageID && m.kind === "you")
+      if (!owner) return { ok: false }
       setOwnMessage(rootID, messageID, { status: "queued", reason: undefined })
-      void runDiscussForOwner(rootID, messageID).catch(() => undefined)
+      void enqueueDiscuss(rootID, owner.itemID, messageID).catch(() => undefined)
       return { ok: true }
     },
 
@@ -617,7 +678,12 @@ export async function setupAttention(ctx: ServerContext) {
         )
         if (!validated.ok) return { content: `Invalid attention item: ${validated.error}` }
         store.putItem(validated.item)
-        postedInTurn.add(toolCtx.sessionID)
+        let posted = postedIdsInTurn.get(toolCtx.sessionID)
+        if (!posted) {
+          posted = new Set<string>()
+          postedIdsInTurn.set(toolCtx.sessionID, posted)
+        }
+        posted.add(validated.item.id)
         await emitChanged({
           sessionID: rootID,
           reason: "posted",
@@ -829,12 +895,16 @@ export async function setupAttention(ctx: ServerContext) {
     // Don't interrupt while background work (subagents/shells) is still running
     if (event.background.length > 0) return
 
-    const didPost = postedInTurn.delete(event.sessionID)
-    if (didPost) return
+    const newlyPostedIds = postedIdsInTurn.get(event.sessionID)
+    postedIdsInTurn.delete(event.sessionID)
 
     // Skip subagent child sessions for idle-catching (they report to their parent, not the user)
     const { rootID, isChild } = await resolveRootSession(event.sessionID)
     if (isChild) return
+
+    const allowNewCapture = !newlyPostedIds || newlyPostedIds.size === 0
+    const openItems = store.listOpen(rootID).filter((i) => !newlyPostedIds?.has(i.id))
+    if (!allowNewCapture && openItems.length === 0) return
 
     try {
       const messages = await ctx.session.context({ sessionID: event.sessionID })
@@ -849,16 +919,57 @@ export async function setupAttention(ctx: ServerContext) {
         .filter(Boolean)
         .join("\n\n")
 
-      const openItems = store.listOpen(rootID)
-      const caught = await detectMissedAttention({
+      const lastUser = [...messages].reverse().find((m) => m.type === "user") as
+        | { type: "user"; text?: string; content?: unknown }
+        | undefined
+      let userText = ""
+      if (lastUser) {
+        if (typeof lastUser.text === "string") {
+          userText = lastUser.text.trim()
+        } else if (Array.isArray(lastUser.content)) {
+          userText = lastUser.content
+            .filter(
+              (p): p is { type: "text"; text: string } =>
+                typeof p === "object" &&
+                p !== null &&
+                (p as { type?: unknown }).type === "text" &&
+                typeof (p as { text?: unknown }).text === "string",
+            )
+            .map((p) => p.text.trim())
+            .filter(Boolean)
+            .join("\n\n")
+        }
+      }
+
+      const reconciled = await reconcileOnIdle({
         ctx,
         sessionID: event.sessionID,
+        userText,
         assistantText,
         openItems,
+        allowNewCapture,
         modelSpec: options.idleCatcher.model,
         minChars: options.idleCatcher.minChars,
       })
-      if (!caught) return
+
+      for (const w of reconciled.withdraw) {
+        const existing = store.getItem(rootID, w.id)
+        if (!existing || existing.status !== "open" || newlyPostedIds?.has(w.id)) continue
+        clearPendingClose(rootID, w.id)
+        discuss.stopForItem(w.id)
+        const now = Date.now()
+        store.putItem({
+          ...existing,
+          status: "withdrawn",
+          withdrawnReason: w.reason,
+          withdrawnAt: new Date(now).toISOString(),
+          updatedAt: now,
+        })
+        await emitChanged({ sessionID: rootID, reason: "withdrawn", itemID: w.id })
+      }
+
+      if (!allowNewCapture || !reconciled.capture) return
+      const caught = reconciled.capture
 
       // Ensure unique ID within the session
       let finalId = caught.id

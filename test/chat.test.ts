@@ -3,6 +3,9 @@ import type { ChatMessage, QueueItem } from "../src/types.js"
 import {
   SESSION_CHARS,
   buildSessionMessage,
+  discussSystemPrompt,
+  discussUserPrompt,
+  normalizeOptionMatch,
   protocolText,
   splitReply,
   verifyOwnerQuote,
@@ -10,6 +13,7 @@ import {
 
 type OwnerMessage = Extract<ChatMessage, { kind: "you" }>
 type AssistantMessage = Extract<ChatMessage, { kind: "assistant" }>
+type SentMessage = Extract<ChatMessage, { kind: "sent" }>
 
 const ownerMessage = (id: string, text: string, at = 0): OwnerMessage => ({
   id,
@@ -24,7 +28,7 @@ const assistantMessage = (
   id: string,
   text: string,
   at = 0,
-  metadata: Pick<AssistantMessage, "model" | "seconds"> = {},
+  metadata: Pick<AssistantMessage, "model" | "seconds" | "checked"> = {},
 ): AssistantMessage => ({
   id,
   kind: "assistant",
@@ -32,6 +36,16 @@ const assistantMessage = (
   text,
   at,
   ...metadata,
+})
+
+const sentMessage = (id: string, text: string, at = 0): SentMessage => ({
+  id,
+  kind: "sent",
+  itemID: "item-1",
+  title: "Choose a direction",
+  text,
+  at,
+  count: 1,
 })
 
 const makeItem = (overrides: Partial<QueueItem> = {}): QueueItem => ({
@@ -164,11 +178,164 @@ describe("verifyOwnerQuote", () => {
     expect(verifyOwnerQuote(thread, "  USE THE SAFE OPTION  ")).toBe(true)
   })
 
-  test("does not accept text found only in assistant replies or an empty quote", () => {
-    const thread: ChatMessage[] = [assistantMessage("assistant-1", "Only the assistant said proceed now.")]
+  test("normalizes smart quotes, en/em dashes, whitespace, and edge punctuation or ellipsis", () => {
+    const thread: ChatMessage[] = [
+      ownerMessage("owner-1", "Don't use 'legacy' - keep \"fast\" mode   enabled now."),
+    ]
 
-    expect(verifyOwnerQuote(thread, "proceed now")).toBe(false)
+    expect(verifyOwnerQuote(thread, "…Don’t use ‘legacy’ — keep “fast”\n\tmode enabled now...")).toBe(true)
+    expect(verifyOwnerQuote(thread, '["legacy" – keep "fast" mode]!')).toBe(true)
+  })
+
+  test("falls back to >=75% in-order word match for >=3 meaningful words in one owner message", () => {
+    const thread: ChatMessage[] = [
+      ownerMessage("owner-1", "Keep the existing retry limit and skip the extra warning banner"),
+      ownerMessage("owner-2", "Utiliser café naïve stratégie demain matin"),
+    ]
+
+    // 4 of 5 words match in order (80% >= 75%) despite a minor typo
+    expect(verifyOwnerQuote(thread, "keep existing retrry limit skip")).toBe(true)
+    // 3 of 4 words match in order (75% >= 75%) with minor elision
+    expect(verifyOwnerQuote(thread, "keep the retryy limit")).toBe(true)
+    // Preserves Unicode letters in LCS fallback
+    expect(verifyOwnerQuote(thread, "utiliser café stratégie demain")).toBe(true)
+  })
+
+  test("rejects empty, punctuation-only, and fabricated quotes", () => {
+    const thread: ChatMessage[] = [ownerMessage("owner-1", "Proceed with the default rollout plan.")]
+
     expect(verifyOwnerQuote(thread, " \n ")).toBe(false)
+    expect(verifyOwnerQuote(thread, '..."!?:;()[]{}')).toBe(false)
+    expect(verifyOwnerQuote(thread, "abort everything immediately")).toBe(false)
+  })
+
+  test("rejects non-substring quotes with fewer than 3 meaningful words or <75% word-order match", () => {
+    const thread: ChatMessage[] = [
+      ownerMessage("owner-1", "Keep the existing retry limit and skip the extra warning banner"),
+    ]
+
+    // Only 2 meaningful words ('keep', 'skip'), not a contiguous substring
+    expect(verifyOwnerQuote(thread, "keep skip")).toBe(false)
+    // Only 2 of 4 words match in order (50% < 75%)
+    expect(verifyOwnerQuote(thread, "keep limit completely fabricated")).toBe(false)
+    // Words present but reversed order (LCS length 1 of 4 = 25% < 75%)
+    expect(verifyOwnerQuote(thread, "banner warning skip keep")).toBe(false)
+  })
+
+  test("rejects quotes split across separate owner messages or found only in assistant/sent messages", () => {
+    const thread: ChatMessage[] = [
+      ownerMessage("owner-1", "Keep the existing retry limit"),
+      ownerMessage("owner-2", "and skip the extra warning banner"),
+      assistantMessage("assistant-1", "Only the assistant said proceed now with deployment."),
+      sentMessage("sent-1", "Only the sent record said approve final release."),
+    ]
+
+    expect(verifyOwnerQuote(thread, "existing retry limit and skip the extra")).toBe(false)
+    expect(verifyOwnerQuote(thread, "proceed now with deployment")).toBe(false)
+    expect(verifyOwnerQuote(thread, "approve final release")).toBe(false)
+  })
+})
+
+describe("normalizeOptionMatch", () => {
+  test("strips leading numbering and trailing recommended tags before case-insensitive matching", () => {
+    const options = ["Keep current behavior", "Enable strict mode"]
+
+    expect(normalizeOptionMatch(options, "1) keep current behavior [Recommended]")).toEqual({
+      answer: "Keep current behavior",
+      matchedOption: "Keep current behavior",
+    })
+    expect(normalizeOptionMatch(options, "2. ENABLE STRICT MODE (recommended)")).toEqual({
+      answer: "Enable strict mode",
+      matchedOption: "Enable strict mode",
+    })
+  })
+
+  test("matches options that themselves contain (recommended)", () => {
+    const options = ["Keep defaults (recommended)", "Custom setup"]
+
+    expect(normalizeOptionMatch(options, "1) Keep defaults")).toEqual({
+      answer: "Keep defaults (recommended)",
+      matchedOption: "Keep defaults (recommended)",
+    })
+    expect(normalizeOptionMatch(options, "keep defaults (recommended)")).toEqual({
+      answer: "Keep defaults (recommended)",
+      matchedOption: "Keep defaults (recommended)",
+    })
+  })
+
+  test("returns trimmed custom decision without matchedOption for middle-ground answers", () => {
+    const options = ["Option A", "Option B"]
+
+    expect(normalizeOptionMatch(options, "  Use Option A for reads and Option B for writes  ")).toEqual({
+      answer: "Use Option A for reads and Option B for writes",
+    })
+  })
+})
+
+describe("discussSystemPrompt", () => {
+  test("frames static options as convenience shortcuts and instructs decisive closing rules", () => {
+    const prompt = discussSystemPrompt(makeItem(), "model-x")
+
+    expect(prompt).toContain("convenience shortcuts, NOT a rigid checkbox form")
+    expect(prompt).toContain("close IMMEDIATELY")
+    expect(prompt).toContain("clear directive, middle-ground policy, or preference")
+    expect(prompt).toContain("invalidates the card's premise")
+    expect(prompt).toContain("delegates ('let the main agent decide')")
+    expect(prompt).toContain("already moot/done")
+    expect(prompt).toContain("NEVER write literal 'close the q' or 'close the question' as <decision>")
+    expect(prompt).toContain("do NOT waste turns re-running glob/grep/read on files already checked")
+  })
+})
+
+describe("discussUserPrompt", () => {
+  test("lists options with bullet dashes and a separate Recommended line without numbered badges", () => {
+    const prompt = discussUserPrompt({
+      item: makeItem({ options: ["Use fast path", "Use safe path"], recommended: 1 }),
+      thread: [],
+      recentSessionReplies: [],
+      siblingTitles: [],
+      message: "Which one should we pick?",
+    })
+
+    expect(prompt).toContain("Options:\n- Use fast path\n- Use safe path\nRecommended: Use safe path")
+    expect(prompt).not.toContain("1) Use fast path")
+    expect(prompt).not.toContain("[Recommended]")
+  })
+
+  test("includes deduped ALREADY CHECKED IN EARLIER TURNS from assistant messages and omits it when empty", () => {
+    const withChecked = discussUserPrompt({
+      item: makeItem(),
+      thread: [
+        assistantMessage("a-1", "Checked files.", 1, {
+          checked: ["read src/chat.ts", "grep \"close\" in src", "read src/chat.ts"],
+        }),
+        assistantMessage("a-2", "Checked more.", 2, {
+          checked: ["  grep \"close\" in src  ", "glob src/**/*.ts"],
+        }),
+      ],
+      recentSessionReplies: [],
+      siblingTitles: [],
+      message: "Go ahead.",
+    })
+
+    expect(withChecked).toContain(
+      [
+        "ALREADY CHECKED IN EARLIER TURNS (do not re-run unless needed):",
+        "- read src/chat.ts",
+        '- grep "close" in src',
+        "- glob src/**/*.ts",
+      ].join("\n"),
+    )
+
+    const withoutChecked = discussUserPrompt({
+      item: makeItem(),
+      thread: [assistantMessage("a-1", "No tools used.", 1)],
+      recentSessionReplies: [],
+      siblingTitles: [],
+      message: "Go ahead.",
+    })
+
+    expect(withoutChecked).not.toContain("ALREADY CHECKED IN EARLIER TURNS")
   })
 })
 
