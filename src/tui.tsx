@@ -1,7 +1,9 @@
 /** @jsxImportSource @opentui/solid */
 import { Plugin } from "@opencode/plugin/tui"
 import type { KeymapCommand, PanelInput } from "@opencode/plugin/tui/context"
+import { SyntaxStyle } from "@opentui/core"
 import type { BoxRenderable, InputRenderable, MouseEvent, Renderable, RGBA, ScrollBoxRenderable } from "@opentui/core"
+import { useRenderer } from "@opentui/solid"
 import { For, Show, createEffect, createSignal, onCleanup, untrack, type Accessor, type JSX } from "solid-js"
 import { createStore } from "solid-js/store"
 import { STARTER_PROMPTS, threadFor } from "./chat.js"
@@ -23,6 +25,7 @@ type ViewMode = "focus" | "inbox"
 interface UIState {
   snapshots: Record<string, SessionSnapshot>
   focusedItemID: Record<string, string>
+  focusTab: Record<string, "decision" | "discuss">
   viewMode: Record<string, ViewMode>
   inboxCursor: Record<string, number>
   expandedDetails: Record<string, boolean>
@@ -249,6 +252,10 @@ function readChangedEvent(value: unknown): ChangedEvent | undefined {
   }
 }
 
+function displayOptionLabel(option: string, isRecommended: boolean): string {
+  return isRecommended ? option.replace(/\s*(?:\(recommended\)|\[recommended\])\s*$/i, "").trimEnd() : option
+}
+
 const errorMessage = (error: unknown): string => {
   if (error instanceof Error) return error.message
   if (isRecord(error)) {
@@ -291,6 +298,7 @@ export default Plugin.define({
     const [state, setState] = createStore<UIState>({
       snapshots: {},
       focusedItemID: {},
+      focusTab: {},
       viewMode: {},
       inboxCursor: {},
       expandedDetails: {},
@@ -302,6 +310,55 @@ export default Plugin.define({
       now: Date.now(),
     })
     const [dialogOpen, setDialogOpen] = createSignal(false)
+
+    const createMarkdownStyle = (
+      owner: ReturnType<typeof useRenderer>["nativeScene"] | undefined,
+      defaultFg: RGBA,
+    ): SyntaxStyle | null => {
+      if (!owner) return null
+      try {
+        return SyntaxStyle.fromStyles(
+          {
+            default: { fg: defaultFg },
+            "markup.heading": { fg: theme.text.base, bold: true },
+            "markup.heading.1": { fg: theme.text.base, bold: true },
+            "markup.heading.2": { fg: theme.text.base, bold: true },
+            "markup.heading.3": { fg: theme.text.base, bold: true },
+            "markup.heading.4": { fg: theme.text.base, bold: true },
+            "markup.heading.5": { fg: theme.text.base, bold: true },
+            "markup.heading.6": { fg: theme.text.base, bold: true },
+            "markup.strong": { fg: theme.text.base, bold: true },
+            "markup.italic": { fg: theme.text.muted, italic: true },
+            "markup.raw": { fg: theme.text.feedback.info.base },
+            "markup.raw.inline": { fg: theme.text.feedback.info.base },
+            "markup.raw.block": { fg: theme.text.feedback.info.base },
+            "markup.code": { fg: theme.text.feedback.info.base },
+            "markup.link": { fg: theme.text.feedback.info.base },
+            "markup.link.url": { fg: theme.text.feedback.info.base },
+            "markup.link.label": { fg: theme.text.feedback.info.base },
+            "string.special.url": { fg: theme.text.feedback.info.base },
+            "markup.list": { fg: theme.text.muted },
+            "markup.list.unchecked": { fg: theme.text.muted },
+            "markup.list.checked": { fg: theme.text.muted },
+            "punctuation.special": { fg: theme.text.muted },
+            "markup.quote": { fg: theme.text.muted, italic: true },
+            conceal: { fg: theme.text.faint },
+          },
+          owner,
+        )
+      } catch {
+        return null
+      }
+    }
+
+    const getFocusTab = (sessionID: string): "decision" | "discuss" =>
+      state.focusTab[sessionID] ?? "decision"
+    const setFocusTab = (sessionID: string, tab: "decision" | "discuss"): void =>
+      setState("focusTab", sessionID, tab)
+    const setFocusedItem = (sessionID: string, itemID: string): void => {
+      if ((state.focusedItemID[sessionID] ?? "") !== itemID) setFocusTab(sessionID, "decision")
+      setState("focusedItemID", sessionID, itemID)
+    }
 
     // ponytail: Server holds durable queue & chat; this store holds only TUI view state.
     const requestVersions = new Map<string, number>()
@@ -549,7 +606,7 @@ export default Plugin.define({
       paddingX?: number
       width?: number | "auto" | `${number}%`
       flexShrink?: number
-      border?: boolean
+      border?: ("left" | "right" | "top" | "bottom")[]
       borderColor?: RGBA
       onActivate: () => void
       children: JSX.Element
@@ -573,7 +630,8 @@ export default Plugin.define({
           paddingX={props.paddingX ?? 1}
           backgroundColor={bgColor()}
           border={props.border}
-          borderColor={props.borderColor}
+          borderStyle={props.border ? "single" : undefined}
+          borderColor={props.border ? props.borderColor : undefined}
           onMouseOver={() => {
             if (!props.disabled) setHovered(true)
           }}
@@ -672,10 +730,10 @@ export default Plugin.define({
         const stillOpen = focusedID !== "" && snapshot.open.some((item) => item.id === focusedID)
         const stillClosed = focusedID !== "" && snapshot.closed.some((item) => item.id === focusedID)
         if (wasOpen && !stillOpen) {
-          setState("focusedItemID", sessionID, successor(prevOpen, focusedID, snapshot.open))
+          setFocusedItem(sessionID, successor(prevOpen, focusedID, snapshot.open))
           scrollPanelTop(sessionID)
         } else if (!focusedID || (!stillOpen && !stillClosed)) {
-          setState("focusedItemID", sessionID, snapshot.open[0]?.id ?? "")
+          setFocusedItem(sessionID, snapshot.open[0]?.id ?? "")
         } else if (snapshot.chat.length > prevChatLen && state.viewMode[sessionID] !== "inbox") {
           scrollPanelBottom(sessionID)
         }
@@ -757,7 +815,7 @@ export default Plugin.define({
     }
 
     const focusItem = (sessionID: string, itemID: string): void => {
-      setState("focusedItemID", sessionID, itemID)
+      setFocusedItem(sessionID, itemID)
       scrollPanelTop(sessionID)
     }
 
@@ -913,6 +971,8 @@ export default Plugin.define({
     ): Promise<void> => {
       const clean = text.trim()
       if (!clean) return
+      setFocusTab(sessionID, "discuss")
+      queueMicrotask(() => scrollPanelBottom(sessionID))
       const result = await requestOk(sessionID, "Send message", () =>
         rpc.sendChat({ sessionID, itemID, text: clean, ...(explainSimply ? { explainSimply: true } : {}) }, rpcOpts(sessionID)),
       )
@@ -923,6 +983,8 @@ export default Plugin.define({
     }
 
     const sendExplainSimply = (sessionID: string): void => {
+      setFocusTab(sessionID, "discuss")
+      queueMicrotask(() => scrollPanelBottom(sessionID))
       const item = selectedOpenItem(sessionID)
       if (!item) return
       const alreadyThinking = state.snapshots[sessionID]?.chat.some(
@@ -1019,6 +1081,18 @@ export default Plugin.define({
       if (next) focusItem(sessionID, next.id)
     }
 
+    function MarkdownBlock(props: {
+      content: string
+      syntaxStyle: SyntaxStyle | null
+      fallbackFg: RGBA
+    }) {
+      return props.syntaxStyle ? (
+        <markdown content={props.content} syntaxStyle={props.syntaxStyle} conceal width="100%" />
+      ) : (
+        <text fg={props.fallbackFg} wrapMode="word">{props.content}</text>
+      )
+    }
+
     const jumpToSession = (sessionID: string): void => {
       context.ui.router.navigate({ type: "session", sessionID })
       openPanelWithoutStealingFocus(sessionID)
@@ -1048,6 +1122,14 @@ export default Plugin.define({
       const isInbox = (): boolean => state.viewMode[sessionID()] === "inbox"
       const isInputFocused = (): boolean => state.inputFocused[sessionID()] === true
       const isArmed = (): boolean => state.keyboardArmed[sessionID()] === true && props.panel.focused
+      const renderer = useRenderer()
+      const detailsStyle = createMarkdownStyle(renderer.nativeScene, theme.text.muted)
+      const discussStyle = createMarkdownStyle(renderer.nativeScene, theme.text.base)
+
+      onCleanup(() => {
+        detailsStyle?.destroy()
+        discussStyle?.destroy()
+      })
 
       createEffect(() => {
         const sid = sessionID()
@@ -1114,7 +1196,7 @@ export default Plugin.define({
           if (firstOpen) {
             focusItem(sid, firstOpen.id)
           } else {
-            setState("focusedItemID", sid, "")
+            setFocusedItem(sid, "")
           }
           return
         }
@@ -1290,18 +1372,38 @@ export default Plugin.define({
               const sid = sessionID()
               const item = selectedItem(sid)
               if (!item) return false
-              toggleDetails(sid, item.id)
+              if (getFocusTab(sid) === "discuss") {
+                setFocusTab(sid, "decision")
+                setState("expandedDetails", `${sid}:${item.id}`, true)
+              } else {
+                toggleDetails(sid, item.id)
+              }
             }),
           },
           {
             id: "attention.chat",
             title: "Focus DISCUSS input",
             group: "Attention",
-            bind: "c,tab",
+            bind: "c",
             run: guardKey(() => {
               const sid = sessionID()
               if (isInbox() || !selectedOpenItem(sid)) return false
+              setFocusTab(sid, "discuss")
               focusChatInput(sid)
+              queueMicrotask(() => scrollPanelBottom(sid))
+            }),
+          },
+          {
+            id: "attention.tab.toggle",
+            title: "Switch Decision / Discuss",
+            group: "Attention",
+            bind: "tab",
+            run: guardKey(() => {
+              const sid = sessionID()
+              if (isInbox() || !selectedItem(sid)) return false
+              const nextTab = getFocusTab(sid) === "decision" ? "discuss" : "decision"
+              setFocusTab(sid, nextTab)
+              if (nextTab === "discuss") queueMicrotask(() => scrollPanelBottom(sid))
             }),
           },
           {
@@ -1398,9 +1500,10 @@ export default Plugin.define({
       const otherCount = (): number =>
         snapshot()?.otherSessions.reduce((total, other) => total + other.openCount, 0) ?? 0
       const openCount = (): number => snapshot()?.open.length ?? 0
+      const openIdx = (): number =>
+        snapshot()?.open.findIndex((item) => item.id === state.focusedItemID[sessionID()]) ?? -1
       const blockingCount = (): number =>
         snapshot()?.open.filter((item) => item.urgency === "blocking").length ?? 0
-      const innerWidth = Math.max(10, (props.panel.width || 60) - 4)
       const nativeAttentionCount = (): number => {
         const family = context.data.session.family(sessionID())
         let total = 0
@@ -1422,6 +1525,7 @@ export default Plugin.define({
           }}
           flexDirection="column"
           flexGrow={1}
+          minHeight={0}
           width="100%"
           height="100%"
           gap={1}
@@ -1443,36 +1547,47 @@ export default Plugin.define({
             flexWrap="wrap"
           >
             <box flexDirection="row" alignItems="center" columnGap={1} rowGap={0} flexWrap="wrap">
-              <text selectable={false} fg={isArmed() ? theme.text.feedback.info.base : theme.text.base}>
-                <strong>ATTENTION</strong>
-              </text>
+              <text selectable={false} fg={theme.text.base}><strong>Attention</strong></text>
+              <text selectable={false} fg={theme.text.muted}>· {openCount()} open</text>
               <Show when={isArmed() && !isInputFocused()}>
-                <text selectable={false} fg={theme.text.feedback.info.base}>
-                  <strong>[KEYS]</strong>
-                </text>
+                <text selectable={false} fg={theme.text.faint}>[KEYS]</text>
               </Show>
-              <text selectable={false} fg={theme.text.muted}>{openCount()} open</text>
               <Show when={blockingCount() > 0}>
                 <text selectable={false} fg={theme.text.feedback.error.base}>
-                  <strong>· {blockingCount()} blocking</strong>
+                  · {blockingCount()} blocking
                 </text>
               </Show>
               <Show when={nativeAttentionCount() > 0}>
                 <text selectable={false} fg={theme.text.muted}>· {nativeAttentionCount()} native</text>
               </Show>
             </box>
-            <box flexDirection="row" alignItems="center" gap={1}>
+            <box flexDirection="row" alignItems="center" gap={1} flexShrink={0}>
+              <Show when={!isInbox() && openIdx() >= 0 && openCount() > 1}>
+                <box flexDirection="row" alignItems="center" gap={1} flexShrink={0}>
+                  {chipButton("◂", () => moveFocus(sessionID(), -1), {
+                    sessionID: sessionID(),
+                    color: theme.text.muted,
+                    paddingX: 0,
+                  })}
+                  <text selectable={false} fg={theme.text.muted}>
+                    {openIdx() + 1}/{openCount()}
+                  </text>
+                  {chipButton("▸", () => moveFocus(sessionID(), 1), {
+                    sessionID: sessionID(),
+                    color: theme.text.muted,
+                    paddingX: 0,
+                  })}
+                </box>
+              </Show>
               <Clickable
                 sessionID={sessionID()}
-                bg={otherCount() > 0 && !isInbox() ? theme.background.raised.high : undefined}
-                hoverBg={theme.background.raised.max}
+                paddingX={0}
                 onActivate={() => toggleView(sessionID())}
               >
-                <text
-                  selectable={false}
-                  fg={isInbox() || otherCount() > 0 ? theme.text.feedback.info.base : theme.text.muted}
-                >
-                  {isInbox() ? "Focus" : otherCount() > 0 ? `Inbox · ${otherCount()}` : "Inbox"}
+                <text selectable={false} fg={isInbox() ? theme.text.feedback.info.base : theme.text.muted}>
+                  {isInbox()
+                    ? <strong>{`Inbox${otherCount() > 0 ? ` (${otherCount()})` : ""}`}</strong>
+                    : `Inbox${otherCount() > 0 ? ` (${otherCount()})` : ""}`}
                 </text>
               </Clickable>
               <Clickable
@@ -1507,6 +1622,8 @@ export default Plugin.define({
                     sessionID={sessionID()}
                     snapshot={currentSnapshot}
                     panelWidth={props.panel.width}
+                    detailsStyle={detailsStyle}
+                    discussStyle={discussStyle}
                   />
                 }
               >
@@ -1520,13 +1637,11 @@ export default Plugin.define({
             )}
           </Show>
 
-          <text selectable={false} wrapMode="none" truncate fg={theme.text.faint}>
+          <text selectable={false} wrapMode="word" flexShrink={0} fg={theme.text.faint}>
             {!isInbox() && isInputFocused()
               ? "Enter send · Esc exit chat"
               : isArmed() && !isInbox()
-                ? innerWidth < 62
-                  ? "1-9 pick · c chat · e explain · s snooze · D dismiss"
-                  : "1-9 pick · c chat · e explain · s snooze · D dismiss · i inbox"
+                ? `1-9 pick · c chat · e explain · s snooze · D dismiss · Tab ${getFocusTab(sessionID()) === "decision" ? "discuss" : "decision"}`
                 : isArmed() && isInbox()
                   ? "↑/↓ select · Enter open · A batch-ack · Esc back"
                   : "Click panel to use shortcuts · i inbox"}
@@ -1539,6 +1654,8 @@ export default Plugin.define({
       sessionID: string
       snapshot: Accessor<SessionSnapshot>
       panelWidth: number
+      detailsStyle: SyntaxStyle | null
+      discussStyle: SyntaxStyle | null
     }) {
       const activeItem = (): QueueItem | undefined => {
         const current = props.snapshot()
@@ -1555,7 +1672,7 @@ export default Plugin.define({
         props.snapshot().otherSessions.filter((other) => other.openCount > 0)
 
       return (
-        <box flexDirection="column" flexGrow={1} gap={1}>
+        <box flexDirection="column" flexGrow={1} minHeight={0}>
           <Show when={activeItem()}>
             {(item) => (
               <FocusCard
@@ -1563,11 +1680,13 @@ export default Plugin.define({
                 item={item}
                 snapshot={props.snapshot}
                 panelWidth={props.panelWidth}
+                detailsStyle={props.detailsStyle}
+                discussStyle={props.discussStyle}
               />
             )}
           </Show>
           <Show when={!activeItem()}>
-            <box flexDirection="column" flexGrow={1} justifyContent="center" alignItems="center" gap={1}>
+            <box flexDirection="column" flexGrow={1} minHeight={0} justifyContent="center" alignItems="center" gap={1}>
               <text selectable={false} fg={theme.text.feedback.success.base}>
                 <strong>You're all caught up</strong>
               </text>
@@ -1622,21 +1741,19 @@ export default Plugin.define({
       item: Accessor<QueueItem>
       snapshot: Accessor<SessionSnapshot>
       panelWidth: number
+      detailsStyle: SyntaxStyle | null
+      discussStyle: SyntaxStyle | null
     }) {
       const isOpen = (): boolean => props.item().status === "open"
       const itemKey = (): string => `${props.sessionID}:${props.item().id}`
+      const activeTab = (): "decision" | "discuss" => getFocusTab(props.sessionID)
       const thread = (): ChatMessage[] => threadFor(props.snapshot().chat, props.item().id)
-      const openIndex = (): number => props.snapshot().open.findIndex((item) => item.id === props.item().id)
       const pendingClose = (): PendingClose | undefined => {
         const closing = props.snapshot().pendingClose
         return closing?.itemID === props.item().id ? closing : undefined
       }
-      const urgencyColor = (urgency: ItemUrgency) =>
-        urgency === "blocking"
-          ? theme.text.feedback.error.base
-          : urgency === "normal"
-            ? theme.text.feedback.warning.base
-            : theme.text.muted
+      const threadBusy = (): boolean =>
+        thread().some((message) => message.kind === "you" && (message.status === "thinking" || message.status === "queued"))
       const urgencyAccent = (urgency: ItemUrgency) =>
         urgency === "blocking"
           ? theme.text.feedback.error.base
@@ -1646,7 +1763,116 @@ export default Plugin.define({
       const kindLabel = (kind: ItemKind): string => kind.toUpperCase()
 
       return (
-        <box flexDirection="column" flexGrow={1} gap={1} flexShrink={1}>
+        <box flexDirection="column" flexGrow={1} flexShrink={1} minHeight={0}>
+          <box flexDirection="column" flexShrink={0}>
+            <box
+              flexDirection="column"
+              gap={0}
+              paddingLeft={1}
+              border={["left"]}
+              borderStyle="single"
+              borderColor={urgencyAccent(props.item().urgency)}
+              flexShrink={0}
+            >
+              <box flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1} rowGap={0}>
+                <text selectable={false} fg={props.item().urgency === "blocking"
+                  ? theme.text.feedback.error.base
+                  : props.item().urgency === "normal"
+                    ? theme.text.feedback.warning.base
+                    : theme.text.muted}>
+                  <strong>{props.item().urgency.toUpperCase()}</strong>
+                </text>
+                <text selectable={false} fg={theme.text.muted}>· {kindLabel(props.item().kind)}</text>
+                <Show when={props.item().autoCaptured === true}>
+                  <text selectable={false} fg={theme.text.faint}>· auto</text>
+                </Show>
+                <Show when={props.item().originAgent}>
+                  <text selectable={false} fg={theme.text.muted}>[subagent: {props.item().originAgent}]</text>
+                </Show>
+                <Show when={props.item().snoozedAt !== undefined && isOpen()}>
+                  <text selectable={false} fg={theme.text.muted}>[snoozed]</text>
+                </Show>
+              </box>
+              <text fg={theme.text.base} selectable wrapMode="word">
+                <strong>{props.item().title}</strong>
+              </text>
+            </box>
+
+            <box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1} flexShrink={0}>
+              <box flexDirection="row" alignItems="center" gap={2} flexShrink={0}>
+                <Clickable
+                  sessionID={props.sessionID}
+                  paddingX={0}
+                  onActivate={() => setFocusTab(props.sessionID, "decision")}
+                >
+                  <text selectable={false} fg={activeTab() === "decision" ? theme.text.feedback.info.base : theme.text.muted}>
+                    {activeTab() === "decision" ? <strong>▸ Decision</strong> : "Decision"}
+                  </text>
+                </Clickable>
+                <Clickable
+                  sessionID={props.sessionID}
+                  paddingX={0}
+                  onActivate={() => {
+                    setFocusTab(props.sessionID, "discuss")
+                    queueMicrotask(() => scrollPanelBottom(props.sessionID))
+                  }}
+                >
+                  <text selectable={false} fg={activeTab() === "discuss" ? theme.text.feedback.info.base : theme.text.muted}>
+                    {activeTab() === "discuss"
+                      ? <strong>{`▸ Discuss${thread().length > 0 ? ` (${thread().length})` : ""}${threadBusy() ? " · …" : ""}`}</strong>
+                      : `Discuss${thread().length > 0 ? ` (${thread().length})` : ""}${threadBusy() ? " · …" : ""}`}
+                  </text>
+                </Clickable>
+              </box>
+              <box flexDirection="row" alignItems="center" gap={1} flexShrink={0}>
+                <Show when={isOpen()} fallback={chipButton(
+                  "← Back",
+                  () => setFocusedItem(props.sessionID, props.snapshot().open[0]?.id ?? ""),
+                  { sessionID: props.sessionID, color: theme.text.muted, paddingX: 0 },
+                )}>
+                  {chipButton("Snooze (s)", () => void snoozeItem(props.sessionID, props.item().id), {
+                    sessionID: props.sessionID,
+                    color: theme.text.muted,
+                    paddingX: 0,
+                  })}
+                  {chipButton("Dismiss (D)", () => void dismissItem(props.sessionID, props.item().id), {
+                    sessionID: props.sessionID,
+                    color: theme.text.muted,
+                    paddingX: 0,
+                  })}
+                </Show>
+              </box>
+            </box>
+            <Hairline width={props.panelWidth} inset={6} />
+          </box>
+
+          <Show when={pendingClose()}>
+            {(closing) => (
+              <box
+                flexDirection="row"
+                flexWrap="wrap"
+                alignItems="center"
+                justifyContent="space-between"
+                columnGap={1}
+                rowGap={0}
+                paddingLeft={1}
+                border={["left"]}
+                borderStyle="single"
+                borderColor={theme.text.feedback.warning.base}
+                flexShrink={0}
+              >
+                <text selectable={false} fg={theme.text.feedback.warning.base}>
+                  Closing: {closing().decision} · {Math.max(0, Math.ceil((closing().dueAt - state.now) / 1000))}s
+                </text>
+                {chipButton("[u] Undo", () => undoClose(props.sessionID), {
+                  sessionID: props.sessionID,
+                  color: theme.text.muted,
+                  paddingX: 0,
+                })}
+              </box>
+            )}
+          </Show>
+
           <scrollbox
             ref={(el) => {
               scrollRefs.set(props.sessionID, el)
@@ -1655,269 +1881,162 @@ export default Plugin.define({
               })
             }}
             flexGrow={1}
+            flexShrink={1}
+            minHeight={0}
             scrollY
             scrollX={false}
             stickyScroll={false}
             paddingRight={1}
           >
-            <box flexDirection="column" gap={1}>
-              <box
-                flexDirection="column"
-                gap={0}
-                paddingX={1}
-                paddingY={0}
-                backgroundColor={theme.background.raised.high}
-                border={["left"]}
-                borderStyle="heavy"
-                borderColor={urgencyAccent(props.item().urgency)}
-              >
-                <box
-                  flexDirection="row"
-                  justifyContent="space-between"
-                  alignItems="center"
-                  gap={1}
-                >
-                  <box flexDirection="row" flexWrap="wrap" alignItems="center" gap={1}>
-                    <text selectable={false} fg={urgencyColor(props.item().urgency)}>
-                      {props.item().urgency === "low"
-                        ? "LOW"
-                        : <strong>{props.item().urgency.toUpperCase()}</strong>}
-                    </text>
-                    <text selectable={false} fg={theme.text.muted}>· {kindLabel(props.item().kind)}</text>
-                    <Show when={props.item().autoCaptured === true}>
-                      <text selectable={false} fg={theme.text.faint}>· auto</text>
-                    </Show>
-                    <Show when={props.item().originAgent}>
-                      <text selectable={false} fg={theme.text.feedback.info.base}>
-                        [subagent: {props.item().originAgent}]
-                      </text>
-                    </Show>
-                    <Show when={props.item().snoozedAt !== undefined && isOpen()}>
-                      <text selectable={false} fg={theme.text.feedback.warning.base}>[snoozed]</text>
-                    </Show>
-                  </box>
-                  <box flexDirection="row" alignItems="center" gap={1} flexShrink={0}>
-                    <Show when={isOpen()}>
-                      <Show when={props.snapshot().open.length > 1}>
-                        {chipButton("◂", () => moveFocus(props.sessionID, -1), {
-                          sessionID: props.sessionID,
-                          color: theme.text.muted,
-                          paddingX: 0,
-                        })}
-                      </Show>
-                      <text selectable={false} fg={theme.text.muted}>
-                        {openIndex() + 1}/{props.snapshot().open.length}
-                      </text>
-                      <Show when={props.snapshot().open.length > 1}>
-                        {chipButton("▸", () => moveFocus(props.sessionID, 1), {
-                          sessionID: props.sessionID,
-                          color: theme.text.muted,
-                          paddingX: 0,
-                        })}
-                      </Show>
-                    </Show>
-                    <Show when={!isOpen()}>
-                      {chipButton(
-                        "← Back",
-                        () => setState("focusedItemID", props.sessionID, props.snapshot().open[0]?.id ?? ""),
-                        { sessionID: props.sessionID, color: theme.text.feedback.info.base, paddingX: 0 },
-                      )}
-                    </Show>
-                  </box>
-                </box>
-
-                <box>
-                  <text fg={theme.text.base} selectable>
-                    <strong>{props.item().title}</strong>
-                  </text>
-                </box>
-                <Show when={props.item().plainSummary !== ""}>
-                  <box marginTop={1}>
-                    <text fg={theme.text.muted} selectable>{props.item().plainSummary}</text>
-                  </box>
-                </Show>
+            <Show when={activeTab() === "decision"}>
+              <box flexDirection="column" gap={1}>
                 <Show
                   when={
-                    props.item().impact ||
-                    props.item().reversible === false ||
-                    props.item().defaultAction ||
-                    !isOpen()
+                    props.item().plainSummary.trim() !== "" &&
+                    props.item().plainSummary.trim() !== props.item().title.trim()
                   }
                 >
-                  <box flexDirection="column" gap={0} marginTop={1}>
-                    <Show when={props.item().impact}>
-                      <text fg={theme.text.feedback.warning.base}>
-                        <strong>Impact:</strong> {props.item().impact}
-                      </text>
+                  <text fg={theme.text.muted} selectable wrapMode="word">{props.item().plainSummary}</text>
+                </Show>
+                <Show when={props.item().impact}>
+                  <text wrapMode="word">
+                    <span style={{ fg: theme.text.feedback.warning.base }}>Impact: </span>
+                    <span style={{ fg: theme.text.muted }}>{props.item().impact}</span>
+                  </text>
+                </Show>
+                <Show when={props.item().defaultAction}>
+                  <text fg={theme.text.faint} wrapMode="word">
+                    While waiting: {props.item().defaultAction}
+                  </text>
+                </Show>
+                <Show when={props.item().reversible === false}>
+                  <text fg={theme.text.feedback.error.base}>Irreversible · Confirm carefully before choosing.</text>
+                </Show>
+                <Show when={!isOpen()}>
+                  <text fg={theme.text.feedback.success.base} wrapMode="word">
+                    Closed: {props.item().answer ?? props.item().withdrawnReason ?? "No answer"}
+                    {props.item().silentAck ? " (silent)" : ""}
+                  </text>
+                </Show>
+
+                <Show when={isOpen()}>
+                  <box flexDirection="column" gap={1}>
+                    <Show when={props.item().kind === "ack"}>
+                      {(() => {
+                        const answer = props.item().options[0] ?? "Acknowledge"
+                        const label = displayOptionLabel(answer, props.item().recommended === 0)
+                        return (
+                          <Clickable
+                            sessionID={props.sessionID}
+                            width="100%"
+                            bg={theme.background.raised.high}
+                            hoverBg={theme.background.raised.max}
+                            border={["left"]}
+                            borderColor={theme.border.base}
+                            onActivate={() => void answerItem(props.sessionID, props.item(), answer)}
+                          >
+                            <box flexDirection="row" alignItems="flex-start" gap={1} width="100%">
+                              <text selectable={false} fg={theme.text.feedback.success.base} width={5} flexShrink={0}>
+                                <strong>[a]</strong>
+                              </text>
+                              <text fg={theme.text.base} wrapMode="word" flexGrow={1} flexShrink={1}>
+                                {label} (silent)
+                              </text>
+                            </box>
+                          </Clickable>
+                        )
+                      })()}
                     </Show>
-                    <Show when={props.item().reversible === false}>
-                      <text fg={theme.text.feedback.error.base}>
-                        <strong>Irreversible</strong> · Confirm carefully before choosing.
-                      </text>
-                    </Show>
-                    <Show when={props.item().defaultAction}>
-                      <text fg={theme.text.muted}>
-                        <strong>While waiting:</strong> {props.item().defaultAction}
-                      </text>
-                    </Show>
-                    <Show when={!isOpen()}>
-                      <text fg={theme.text.feedback.success.base}>
-                        <strong>Closed:</strong> {props.item().answer ?? props.item().withdrawnReason ?? "No answer"}
-                        {props.item().silentAck ? " (silent)" : ""}
-                      </text>
+                    <For each={props.item().options}>
+                      {(option, index) => {
+                        const optionIdx = index()
+                        const recommended = props.item().recommended === optionIdx
+                        const risky = isRiskyOption(option)
+                        const prefix = `[${optionIdx + 1}]${recommended ? " ★" : risky ? " !" : ""}`
+                        const duplicateAck =
+                          props.item().kind === "ack" &&
+                          optionIdx === 0 &&
+                          displayOptionLabel(option, recommended).trim().toLowerCase() === "acknowledge"
+                        return (
+                          <Show when={!duplicateAck}>
+                            <Clickable
+                              sessionID={props.sessionID}
+                              width="100%"
+                              bg={theme.background.raised.high}
+                              hoverBg={theme.background.raised.max}
+                              border={["left"]}
+                              borderColor={recommended ? theme.text.feedback.info.base : theme.border.base}
+                              onActivate={() => void answerItem(props.sessionID, props.item(), option)}
+                            >
+                              <box flexDirection="row" alignItems="flex-start" gap={1} width="100%">
+                                <text
+                                  selectable={false}
+                                  fg={risky ? theme.text.feedback.warning.base : recommended ? theme.text.feedback.info.base : theme.text.muted}
+                                  width={5}
+                                  flexShrink={0}
+                                >
+                                  {prefix}
+                                </text>
+                                <text
+                                  fg={risky ? theme.text.feedback.warning.base : theme.text.base}
+                                  wrapMode="word"
+                                  flexGrow={1}
+                                  flexShrink={1}
+                                >
+                                  {displayOptionLabel(option, recommended)}
+                                </text>
+                              </box>
+                            </Clickable>
+                          </Show>
+                        )
+                      }}
+                    </For>
+                    <Show when={props.item().allowCustom}>
+                      <Clickable
+                        sessionID={props.sessionID}
+                        width="100%"
+                        bg={theme.background.raised.high}
+                        hoverBg={theme.background.raised.max}
+                        border={["left"]}
+                        borderColor={theme.border.base}
+                        onActivate={() => void customAnswer(props.sessionID)}
+                      >
+                        <box flexDirection="row" alignItems="flex-start" gap={1} width="100%">
+                          <text selectable={false} fg={theme.text.feedback.info.base} width={5} flexShrink={0}>[t]</text>
+                          <text fg={theme.text.feedback.info.base} wrapMode="word" flexGrow={1} flexShrink={1}>
+                            {props.item().kind === "ack" ? "Add comment / override…" : "Type another answer…"}
+                          </text>
+                        </box>
+                      </Clickable>
                     </Show>
                   </box>
                 </Show>
-                <Show when={state.expandedDetails[itemKey()]}>
-                  <box marginTop={1}>
-                    <text fg={theme.text.muted} selectable>
-                      {props.item().details || "No additional details."}
-                    </text>
-                  </box>
-                </Show>
-                <box
-                  flexDirection="row"
-                  flexWrap="wrap"
-                  alignItems="center"
-                  gap={2}
-                  marginTop={1}
-                >
-                  <Show when={props.item().details !== ""}>
+
+                <Show when={props.item().details.trim() !== ""}>
+                  <box flexDirection="column" gap={1}>
                     {chipButton(
-                      state.expandedDetails[itemKey()] ? "▾ Hide (d)" : "▸ Details (d)",
+                      state.expandedDetails[itemKey()] ? "▾ Details (d)" : "▸ Details (d)",
                       () => toggleDetails(props.sessionID, props.item().id),
                       { sessionID: props.sessionID, color: theme.text.muted, paddingX: 0 },
                     )}
-                  </Show>
-                  <Show when={isOpen()}>
-                    {chipButton("Snooze (s)", () => void snoozeItem(props.sessionID, props.item().id), {
-                      sessionID: props.sessionID,
-                      color: theme.text.muted,
-                      paddingX: 0,
-                    })}
-                    {chipButton("Dismiss (D)", () => void dismissItem(props.sessionID, props.item().id), {
-                      sessionID: props.sessionID,
-                      color: theme.text.muted,
-                      paddingX: 0,
-                    })}
-                  </Show>
-                </box>
-              </box>
-
-              <Show when={isOpen()}>
-                <box flexDirection="column" gap={0}>
-                  <Show when={props.item().kind === "ack"}>
-                    <Clickable
-                      sessionID={props.sessionID}
-                      width="100%"
-                      paddingX={1}
-                      bg={theme.background.raised.high}
-                      hoverBg={theme.background.raised.max}
-                      onActivate={() =>
-                        void answerItem(props.sessionID, props.item(), props.item().options[0] ?? "Acknowledge")
-                      }
-                    >
-                      <text selectable={false} fg={theme.text.feedback.success.base}>
-                        <strong>[a]</strong> {props.item().options[0] ?? "Acknowledge"}{" "}
-                        <span style={{ fg: theme.text.muted }}>(silent)</span>
-                      </text>
-                    </Clickable>
-                  </Show>
-                  <For each={props.item().options}>
-                    {(option, index) => {
-                      const idx = () => index()
-                      const skipDupAck = () =>
-                        props.item().kind === "ack" &&
-                        idx() === 0 &&
-                        option.trim().toLowerCase() === "acknowledge"
-                      return (
-                        <Show when={!skipDupAck()}>
-                          {(() => {
-                            const optionIdx = idx()
-                            const recommended = props.item().recommended === optionIdx
-                            const risky = isRiskyOption(option)
-                            const color = risky
-                              ? theme.text.feedback.warning.base
-                              : recommended
-                                ? theme.text.feedback.success.base
-                                : theme.text.base
-                            return (
-                              <Clickable
-                                sessionID={props.sessionID}
-                                width="100%"
-                                paddingX={1}
-                                bg={recommended ? theme.background.raised.high : theme.background.raised.base}
-                                hoverBg={theme.background.raised.max}
-                                onActivate={() => void answerItem(props.sessionID, props.item(), option)}
-                              >
-                                <text selectable={false} fg={color}>
-                                  <strong>[{optionIdx + 1}]</strong>{" "}
-                                  {recommended ? "★ " : ""}
-                                  {risky ? "(!) " : ""}
-                                  {option}
-                                </text>
-                              </Clickable>
-                            )
-                          })()}
-                        </Show>
-                      )
-                    }}
-                  </For>
-                  <Show when={props.item().allowCustom}>
-                    <Clickable
-                      sessionID={props.sessionID}
-                      width="100%"
-                      paddingX={1}
-                      bg={theme.background.raised.base}
-                      hoverBg={theme.background.raised.max}
-                      onActivate={() => void customAnswer(props.sessionID)}
-                    >
-                      <text selectable={false} fg={theme.text.feedback.info.base}>
-                        {props.item().kind === "ack"
-                          ? "[t] Add comment / override…"
-                          : "[t] Type another answer…"}
-                      </text>
-                    </Clickable>
-                  </Show>
-                </box>
-              </Show>
-
-              <Show when={pendingClose()}>
-                {(closing) => (
-                  <box
-                    flexDirection="row"
-                    flexWrap="wrap"
-                    alignItems="center"
-                    justifyContent="space-between"
-                    columnGap={1}
-                    rowGap={0}
-                    paddingX={1}
-                    paddingY={0}
-                    backgroundColor={theme.background.raised.high}
-                    border={["left"]}
-                    borderStyle="single"
-                    borderColor={theme.text.feedback.warning.base}
-                  >
-                    <text selectable={false} fg={theme.text.feedback.warning.base}>
-                      <strong>Closing:</strong> {closing().decision} ·{" "}
-                      {Math.max(0, Math.ceil((closing().dueAt - state.now) / 1000))}s
-                    </text>
-                    {chipButton("[u] Undo", () => undoClose(props.sessionID), {
-                      sessionID: props.sessionID,
-                      color: theme.text.feedback.info.base,
-                      bold: true,
-                    })}
+                    <Show when={state.expandedDetails[itemKey()]}>
+                      <box border={["left"]} borderStyle="single" borderColor={theme.border.base} paddingLeft={1}>
+                        <MarkdownBlock
+                          content={props.item().details}
+                          syntaxStyle={props.detailsStyle}
+                          fallbackFg={theme.text.muted}
+                        />
+                      </box>
+                    </Show>
                   </box>
-                )}
-              </Show>
+                </Show>
+              </box>
+            </Show>
 
-              <Hairline width={props.panelWidth} inset={6} />
+            <Show when={activeTab() === "discuss"}>
               <box flexDirection="column" gap={1}>
-                <text selectable={false} fg={theme.text.feedback.info.base}>
-                  <strong>DISCUSS</strong>{" "}
-                  <span style={{ fg: theme.text.faint }}>read-only · separate from main chat</span>
-                </text>
                 <Show when={thread().length === 0 && isOpen()}>
+                  <text fg={theme.text.faint}>Read-only · separate from main chat</text>
                   <box flexDirection="row" flexWrap="wrap" gap={1}>
                     <For each={STARTER_PROMPTS}>
                       {(starter, index) =>
@@ -1947,15 +2066,16 @@ export default Plugin.define({
                       sessionID={props.sessionID}
                       message={message}
                       snapshot={props.snapshot}
+                      discussStyle={props.discussStyle}
                     />
                   )}
                 </For>
               </box>
-            </box>
+            </Show>
           </scrollbox>
 
           <Show when={isOpen()}>
-            <box flexDirection="column" gap={0} flexShrink={0}>
+            <box flexDirection="column" gap={0} flexShrink={0} minHeight={1}>
               <Hairline
                 width={props.panelWidth}
                 inset={4}
@@ -1972,6 +2092,7 @@ export default Plugin.define({
       sessionID: string
       message: ChatMessage
       snapshot: Accessor<SessionSnapshot>
+      discussStyle: SyntaxStyle | null
     }) {
       if (props.message.kind === "you") {
         const msg = () => props.message as Extract<ChatMessage, { kind: "you" }>
@@ -2032,7 +2153,7 @@ export default Plugin.define({
       if (props.message.kind === "assistant") {
         const msg = props.message
         const key = `${props.sessionID}:${msg.id}`
-        const isLong = msg.text.length > 800
+        const isLong = msg.text.length > 1600
         const expanded = (): boolean => state.expandedMessages[key] === true
         const checked = msg.checked?.join(" · ")
         return (
@@ -2047,16 +2168,18 @@ export default Plugin.define({
             borderColor={theme.text.feedback.info.base}
           >
             <text selectable={false} fg={theme.text.feedback.info.base}>
-              <strong>Partner</strong>
+              <strong>Discuss</strong>
               {msg.model ? ` · ${msg.model}` : ""}
               {finiteNumber(msg.seconds) ? ` · ${msg.seconds.toFixed(1)}s` : ""}
             </text>
             <Show when={checked}>
               <text fg={theme.text.faint}>Checked: {checked}</text>
             </Show>
-            <text fg={theme.text.base} selectable>
-              {isLong && !expanded() ? `${msg.text.slice(0, 800)}…` : msg.text}
-            </text>
+            <MarkdownBlock
+              content={isLong && !expanded() ? `${msg.text.slice(0, 1600)}…` : msg.text}
+              syntaxStyle={props.discussStyle}
+              fallbackFg={theme.text.base}
+            />
             <Show when={isLong}>
               {chipButton(
                 expanded() ? "[less ▴]" : "[more ▾]",
@@ -2124,6 +2247,8 @@ export default Plugin.define({
           flexDirection="row"
           alignItems="center"
           gap={1}
+          height={1}
+          minHeight={1}
           flexShrink={0}
           paddingX={1}
           backgroundColor={theme.background.raised.high}

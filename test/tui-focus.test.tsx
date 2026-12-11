@@ -76,6 +76,9 @@ async function mountHarness(opts: HarnessOptions) {
   let closeCalls = 0
   const layers: Array<() => any> = []
   const dispatched: string[] = []
+  const answerCalls: Array<{ sessionID: string; itemID: string; answer: string; typed?: boolean }> = []
+  const dismissCalls: Array<{ sessionID: string; itemID: string; reason?: string }> = []
+  const sendChatCalls: Array<{ sessionID: string; itemID: string; text: string; explainSimply?: boolean }> = []
   const [panelFocused, setPanelFocused] = createSignal(false)
   const [presentation, setPresentation] = createSignal<"panel" | "fullscreen">("panel")
 
@@ -112,6 +115,7 @@ async function mountHarness(opts: HarnessOptions) {
             return { cleared }
           },
           answer: async ({ itemID, answer }: { itemID: string; answer: string }) => {
+            answerCalls.push({ sessionID: "s1", itemID, answer })
             const idx = openItems.findIndex((i) => i.id === itemID)
             if (idx < 0) return { ok: false, error: "not found" }
             const [item] = openItems.splice(idx, 1)
@@ -125,7 +129,12 @@ async function mountHarness(opts: HarnessOptions) {
             return { acked: acks.length, errors: [] }
           },
           dismiss: async ({ itemID }: { itemID: string }) => {
+            dismissCalls.push({ sessionID: "s1", itemID })
             openItems = openItems.filter((i) => i.id !== itemID)
+            return { ok: true }
+          },
+          sendChat: async (args: { sessionID: string; itemID: string; text: string; explainSimply?: boolean }) => {
+            sendChatCalls.push(args)
             return { ok: true }
           },
           events: {
@@ -269,6 +278,14 @@ async function mountHarness(opts: HarnessOptions) {
     return undefined
   }
 
+  const registeredBind = (id: string): string | undefined => {
+    for (const factory of layers) {
+      const cmd = (factory().commands ?? []).find((c: any) => c.id === id)
+      if (cmd) return cmd.bind
+    }
+    return undefined
+  }
+
   return {
     tr,
     get chatInput() {
@@ -298,6 +315,9 @@ async function mountHarness(opts: HarnessOptions) {
     setPresentation,
     dispatched,
     clearStaleCalls,
+    answerCalls,
+    dismissCalls,
+    sendChatCalls,
     emitChanged(data: Record<string, unknown>) {
       changedCb?.({ data })
     },
@@ -306,7 +326,24 @@ async function mountHarness(opts: HarnessOptions) {
       await tr.mockMouse.click(40, 2)
       await tr.renderOnce()
     },
+    async clickTab(tab: "Decision" | "Discuss") {
+      const lines = tr.captureCharFrame().split("\n")
+      const row = lines.findIndex((line) => line.includes("Decision") && line.includes("Discuss"))
+      if (row < 0) throw new Error("Focus tab row is not visible")
+      const column = lines[row]!.indexOf(tab) + Math.floor(tab.length / 2)
+      await tr.mockMouse.click(column, row)
+      await tr.renderOnce()
+    },
+    async clickText(text: string) {
+      const lines = tr.captureCharFrame().split("\n")
+      const row = lines.findIndex((line) => line.includes(text))
+      if (row < 0) throw new Error(`Text is not visible: ${text}`)
+      const column = lines[row]!.indexOf(text) + Math.floor(text.length / 2)
+      await tr.mockMouse.click(column, row)
+      await tr.renderOnce()
+    },
     runPanelCommand,
+    registeredBind,
     dispose() {
       tr.dispose()
     },
@@ -658,13 +695,25 @@ describe("TUI attention focus return", () => {
       expect(frame).not.toMatch(/[┌┐└┘]/)
       expect(frame).toContain("1 open")
       expect(frame).not.toContain("blocking")
-      expect(frame).toContain("Inbox · 15")
+      expect(frame).toContain("Inbox (15)")
       expect(frame).toContain("›")
       expect(frame).toContain("Ask, refine, or add context…")
-      expect(frame).toContain("[e] Explain simply")
+      expect(frame).toContain("Send")
+      expect(frame).toContain("Decision")
+      expect(frame).toContain("Discuss")
 
-      const lines = frame.split("\n")
-      const chipLines = lines.filter((line) =>
+      await h.clickInPanel()
+      // The panel command mimics Tab while the composer is not focused.
+      h.runPanelCommand("attention.tab.toggle")
+      await h.tr.renderOnce()
+      const discussFrame = h.tr.captureCharFrame()
+      const header = discussFrame.split("\n").find((line) => line.includes("Attention ·"))
+      expect(header).toContain("Inbox (15)")
+      expect(discussFrame).toContain("[e] Explain simply")
+      expect(discussFrame).toContain("1-9 pick · c chat · e explain · s snooze · D dismiss")
+      expect(discussFrame).toContain("Tab decision")
+
+      const chipLines = discussFrame.split("\n").filter((line) =>
         ["[e] Explain simply", "What happens if I pick 1?", "Is this reversible?", "Check the code for this"].some(
           (label) => line.includes(label),
         ),
@@ -673,12 +722,385 @@ describe("TUI attention focus return", () => {
       for (const line of chipLines) {
         expect(line).not.toMatch(/\]Explain|\?Is this|reversible\?Check/)
       }
+    } finally {
+      h.dispose()
+    }
+  })
 
+  test("renders the recommended option with a left-only border", async () => {
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "recommended", title: "Recommended option", recommended: 0 })],
+    })
+    try {
+      const frame = h.tr.captureCharFrame()
+      expect(frame).toMatch(/│\s+\[1\] ★ Yes/)
+      expect(frame).not.toMatch(/[┌┐└┘]/)
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("switches Decision and Discuss tabs by click and Tab, and resets on item changes", async () => {
+    const h = await mountHarness({
+      initialOpen: [
+        makeItem({ id: "tab-1", title: "First tab item" }),
+        makeItem({ id: "tab-2", title: "Second tab item" }),
+        makeItem({ id: "tab-3", title: "Third tab item" }),
+        makeItem({ id: "tab-4", title: "Fourth tab item" }),
+        makeItem({ id: "tab-5", title: "Fifth tab item" }),
+      ],
+      height: 40,
+    })
+    const activeTabLine = (tab: "Decision" | "Discuss") => {
+      const frame = h.tr.captureCharFrame()
+      const line = frame.split("\n").find((row) => row.includes("Decision") && row.includes("Discuss"))
+      expect(line).toContain(`▸ ${tab}`)
+      return frame
+    }
+    try {
+      await h.clickTab("Discuss")
+      activeTabLine("Discuss")
+      await h.clickTab("Decision")
+      activeTabLine("Decision")
+      expect(h.panelFocused).toBe(true)
+
+      // The Tab binding is available while the panel is focused and the composer is not.
+      h.runPanelCommand("attention.tab.toggle")
+      await h.tr.renderOnce()
+      activeTabLine("Discuss")
+      h.runPanelCommand("attention.tab.toggle")
+      await h.tr.renderOnce()
+      activeTabLine("Decision")
+
+      // Moving to the next item and jumping to an Inbox row both restore Decision.
+      await h.clickTab("Discuss")
+      h.runPanelCommand("attention.next")
+      await h.tr.renderOnce()
+      expect(activeTabLine("Decision")).toContain("Second tab item")
+
+      await h.clickTab("Discuss")
+      await h.clickText("Inbox")
+      expect(h.tr.captureCharFrame()).toContain("NORMAL")
+      await h.clickText("Third tab item")
+      expect(activeTabLine("Decision")).toContain("Third tab item")
+
+      // Answering and dismissing advance focus and leave the next item on Decision.
+      await h.clickTab("Discuss")
+      h.runPanelCommand("attention.option.1")
+      await Bun.sleep(50)
+      await h.tr.renderOnce()
+      expect(activeTabLine("Decision")).toContain("Fourth tab item")
+
+      await h.clickTab("Discuss")
+      h.runPanelCommand("attention.dismiss")
+      await Bun.sleep(50)
+      await h.tr.renderOnce()
+      expect(activeTabLine("Decision")).toContain("Fifth tab item")
+      expect(h.answerCalls.map((call) => call.itemID)).toEqual(["tab-3"])
+      expect(h.dismissCalls.map((call) => call.itemID)).toEqual(["tab-4"])
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("sending from the composer and Explain simply automatically opens Discuss", async () => {
+    const composer = await mountHarness({
+      initialOpen: [makeItem({ id: "composer-item", title: "Composer item" })],
+    })
+    try {
+      await composer.clickText("Ask, refine, or add context…")
+      await composer.tr.mockInput.typeText("Please inspect this")
+      composer.tr.mockInput.pressEnter()
+      await Bun.sleep(50)
+      await composer.tr.renderOnce()
+      const line = composer.tr.captureCharFrame().split("\n").find((row) => row.includes("Decision") && row.includes("Discuss"))
+      expect(line).toContain("▸ Discuss")
+      expect(composer.sendChatCalls).toEqual([
+        { sessionID: "s1", itemID: "composer-item", text: "Please inspect this" },
+      ])
+    } finally {
+      composer.dispose()
+    }
+
+    const explain = await mountHarness({
+      initialOpen: [makeItem({ id: "explain-item", title: "Explain item" })],
+    })
+    try {
+      await explain.clickTab("Decision")
+      explain.runPanelCommand("attention.explain")
+      await Bun.sleep(50)
+      await explain.tr.renderOnce()
+      const line = explain.tr.captureCharFrame().split("\n").find((row) => row.includes("Decision") && row.includes("Discuss"))
+      expect(line).toContain("▸ Discuss")
+      expect(explain.sendChatCalls).toHaveLength(1)
+      expect(explain.sendChatCalls[0]).toMatchObject({
+        sessionID: "s1",
+        itemID: "explain-item",
+        explainSimply: true,
+      })
+    } finally {
+      explain.dispose()
+    }
+  })
+
+  test("pressing d from Discuss returns to Decision and expands Details", async () => {
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "details-hotkey", title: "Details hotkey", details: "Details body visible" })],
+    })
+    try {
+      await h.clickTab("Discuss")
+      h.runPanelCommand("attention.details")
+      await h.tr.renderOnce()
+      const frame = h.tr.captureCharFrame()
+      const tabs = frame.split("\n").find((line) => line.includes("Decision") && line.includes("Discuss"))
+      expect(tabs).toContain("▸ Decision")
+      expect(frame).toContain("Details body visible")
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("renders every answer option above expanded Details", async () => {
+    const h = await mountHarness({
+      initialOpen: [
+        makeItem({
+          id: "options-before-details",
+          title: "Options before details",
+          details: "Expanded details body marker",
+        }),
+      ],
+    })
+    try {
+      await h.clickTab("Decision")
+      h.runPanelCommand("attention.details")
+      await h.tr.renderOnce()
+      const lines = h.tr.captureCharFrame().split("\n")
+      const optionRows = ["[1]", "[2]", "[t]"].map((label) => lines.findIndex((line) => line.includes(label)))
+      const detailsBodyRow = lines.findIndex((line) => line.includes("Expanded details body marker"))
+      expect(optionRows.every((row) => row >= 0)).toBe(true)
+      expect(detailsBodyRow).toBeGreaterThan(Math.max(...optionRows))
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("shows recommended labels without suffix duplication but answers with the original text", async () => {
+    for (const option of ["Use staging (Recommended)", "Use staging [Recommended]"]) {
+      const h = await mountHarness({
+        initialOpen: [makeItem({ id: `recommended-${option.length}`, title: "Deployment target", options: [option], recommended: 0 })],
+      })
+      try {
+        const frame = h.tr.captureCharFrame()
+        expect(frame).toContain("★")
+        expect(frame).toContain("Use staging")
+        expect(frame).not.toContain("(Recommended)")
+        expect(frame).not.toContain("[Recommended]")
+
+        const optionLines = frame.split("\n")
+        const optionRow = optionLines.findIndex((line) => line.includes("[1]") && line.includes("Use staging"))
+        expect(optionRow).toBeGreaterThanOrEqual(0)
+        await h.tr.mockMouse.click(optionLines[optionRow]!.indexOf("[1]") + 2, optionRow)
+        await Bun.sleep(50)
+        await h.tr.renderOnce()
+        expect(h.answerCalls[0]?.answer).toBe(option)
+      } finally {
+        h.dispose()
+      }
+    }
+  })
+
+  test("wraps long option text under its label rather than its numeric prefix", async () => {
+    const h = await mountHarness({
+      initialOpen: [
+        makeItem({
+          id: "wrapped-option",
+          title: "Wrapped option",
+          options: [
+            "Review deployments only after the staging environment passes all integration tests and security checks",
+          ],
+        }),
+      ],
+      panelWidth: 56,
+      renderWidth: 56,
+      height: 30,
+    })
+    try {
+      const lines = h.tr.captureCharFrame().split("\n")
+      const firstLineIndex = lines.findIndex((line) => line.includes("[1]") && line.includes("Review"))
+      const firstLine = lines[firstLineIndex]
+      const labelColumn = firstLine?.indexOf("Review") ?? -1
+      const continuation = lines.find((line) => line.includes("environment passes"))
+      expect(firstLineIndex).toBeGreaterThanOrEqual(0)
+      expect(continuation?.indexOf("environment")).toBe(labelColumn)
+      expect(labelColumn).toBeGreaterThan(firstLine?.indexOf("[1]") ?? -1)
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("aligns acknowledgement, recommended, risky, ordinary, and custom-answer labels", async () => {
+    const h = await mountHarness({
+      initialOpen: [
+        makeItem({
+          id: "prefix-columns",
+          kind: "ack",
+          title: "Prefix columns",
+          options: ["Proceed now", "Delete production release", "Continue carefully"],
+          recommended: 0,
+        }),
+      ],
+    })
+    try {
+      const lines = h.tr.captureCharFrame().split("\n")
+      const rows = [
+        ["[a]", "Proceed"],
+        ["[1] ★", "Proceed"],
+        ["[2] !", "Delete"],
+        ["[3]", "Continue"],
+        ["[t]", "Add comment / override"],
+      ] as const
+      const labelColumns = rows.map(([prefix, label]) => {
+        const line = lines.find((row) => row.includes(prefix) && row.includes(label))
+        expect(line).toBeDefined()
+        return line!.indexOf(label)
+      })
+      expect(labelColumns).toEqual(Array(rows.length).fill(labelColumns[0]))
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("renders Details and Discuss replies as native Markdown and disposes cleanly", async () => {
+    const h = await mountHarness({
+      initialOpen: [
+        makeItem({
+          id: "markdown-item",
+          title: "Markdown item",
+          details: "### Section Title\n\n**Important** check `foo.ts`\n\n- First bullet",
+        }),
+      ],
+      chat: [
+        {
+          id: "markdown-reply",
+          kind: "assistant",
+          itemID: "markdown-item",
+          text: "### Reply Heading\n\nUse **staging** with `deploy.sh`",
+          at: Date.now(),
+        },
+      ],
+      height: 40,
+    })
+    try {
+      await h.clickTab("Decision")
+      h.runPanelCommand("attention.details")
+      await h.tr.flush()
+      const decisionFrame = h.tr.captureCharFrame()
+      await h.clickTab("Discuss")
+      await h.tr.flush()
+      const discussFrame = h.tr.captureCharFrame()
+
+      for (const text of ["Section Title", "Important", "foo.ts"]) {
+        expect(decisionFrame).toContain(text)
+      }
+      for (const text of ["Reply Heading", "staging", "deploy.sh"]) {
+        expect(discussFrame).toContain(text)
+      }
+      const renderedMarkdown = `${decisionFrame}\n${discussFrame}`
+      expect(renderedMarkdown).not.toContain("###")
+      expect(renderedMarkdown).not.toContain("**")
+      expect(renderedMarkdown).not.toContain("`")
+    } finally {
+      await h.tr.dispose()
+    }
+  })
+
+  test("keeps the composer and pinned tabs visible above overflowing Details at 56×36 and 56×24", async () => {
+    const details = Array.from(
+      { length: 50 },
+      (_, index) => `### Detail ${index + 1}\nOverflow body line ${index + 1} with more content.`,
+    ).join("\n\n")
+
+    for (const height of [36, 24]) {
+      const h = await mountHarness({
+        initialOpen: [makeItem({ id: `overflow-${height}`, title: "Overflow item", details })],
+        panelWidth: 56,
+        renderWidth: 56,
+        height,
+      })
+      try {
+        await h.clickTab("Decision")
+        h.runPanelCommand("attention.details")
+        await h.tr.flush()
+
+        const lines = h.tr.captureCharFrame().split("\n")
+        const tabsRow = lines.findIndex((line) => line.includes("Decision") && line.includes("Discuss"))
+        const titleRow = lines.findIndex((line) => line.includes("Overflow item"))
+        const composerRow = lines.findIndex((line) => line.includes("Ask, refine, or add context"))
+        expect(tabsRow).toBeGreaterThanOrEqual(0)
+        expect(tabsRow).toBeLessThan(10)
+        expect(titleRow).toBeGreaterThanOrEqual(0)
+        expect(titleRow).toBeLessThan(10)
+        expect(composerRow).toBeGreaterThanOrEqual(height - 5)
+        expect(lines[composerRow]).toContain("Send")
+      } finally {
+        h.dispose()
+      }
+    }
+  })
+
+  test("allows option hotkeys from Discuss when its composer is not focused", async () => {
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "discuss-hotkey", title: "Discuss hotkey", options: ["Approve", "Reject"] })],
+    })
+    try {
+      expect(h.registeredBind("attention.tab.toggle")).toBe("tab")
+      expect(h.registeredBind("attention.explain")).toBe("e")
+      expect(h.registeredBind("attention.details")).toBe("d")
+      expect(h.registeredBind("attention.option.2")).toBe("2")
+      await h.clickTab("Discuss")
+      expect(h.chatInput.focused).toBe(false)
+      expect(h.runPanelCommand("attention.option.2")).not.toBe(false)
+      await Bun.sleep(50)
+      await h.tr.renderOnce()
+
+      expect(h.answerCalls).toEqual([{ sessionID: "s1", itemID: "discuss-hotkey", answer: "Reject" }])
+      expect(h.openItems).toHaveLength(0)
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("keeps Impact's colon together and hides the pager on a closed Inbox item", async () => {
+    const h = await mountHarness({
+      initialOpen: [
+        makeItem({
+          id: "impact-item",
+          title: "Impact item",
+          impact: "Staging API pauses during rollout while checks run.",
+        }),
+        makeItem({ id: "still-open-1", title: "Still open one" }),
+        makeItem({ id: "still-open-2", title: "Still open two" }),
+      ],
+      panelWidth: 56,
+      renderWidth: 56,
+      height: 36,
+    })
+    try {
       await h.clickInPanel()
-      const armedFrame = h.tr.captureCharFrame()
-      const header = armedFrame.split("\n").find((line) => line.includes("ATTENTION"))
-      expect(header).toContain("Inbox · 15")
-      expect(armedFrame).toContain("1-9 pick · c chat · e explain · s snooze · D dismiss")
+      const decisionFrame = h.tr.captureCharFrame()
+      expect(decisionFrame).toContain("Impact:")
+      expect(decisionFrame).not.toMatch(/Impact\s*\n\s*:/)
+
+      h.runPanelCommand("attention.option.1")
+      await Bun.sleep(50)
+      await h.tr.renderOnce()
+      await h.clickText("Inbox")
+      await h.clickText("Impact item")
+
+      const closedFrame = h.tr.captureCharFrame()
+      expect(closedFrame).toContain("Impact item")
+      expect(closedFrame).toContain("2 open")
+      expect(closedFrame).not.toContain("◂ 1/")
     } finally {
       h.dispose()
     }
@@ -945,10 +1367,19 @@ describe("TUI attention focus return", () => {
       ],
     })
     try {
+      await h.clickInPanel()
+      const decisionFrame = h.tr.captureCharFrame()
+      expect(decisionFrame).toContain("Decision")
+      expect(decisionFrame).toContain("Closing:")
+      expect(decisionFrame).not.toMatch(/[┌┐└┘]/)
+
+      h.runPanelCommand("attention.tab.toggle")
+      await h.tr.renderOnce()
+
       const frame = h.tr.captureCharFrame()
       expect(frame).toContain("Closing:")
       expect(frame).toContain("You")
-      expect(frame).toContain("Partner")
+      expect(frame).toContain("Discuss")
       expect(frame).toContain("Checked: source checked")
       expect(frame).toContain("Sent to session")
       expect(frame).not.toMatch(/[┌┐└┘]/)
