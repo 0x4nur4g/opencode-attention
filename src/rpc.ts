@@ -14,6 +14,22 @@ export const AttentionRpc = Rpc.define({
       },
       output: { type: "object" },
     },
+    clearStale: {
+      input: {
+        type: "object",
+        properties: {
+          sessionID: { type: "string" },
+          maxAgeMs: { type: "number" },
+        },
+        required: ["sessionID"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: { cleared: { type: "number" } },
+        required: ["cleared"],
+      },
+    },
     answer: {
       input: {
         type: "object",

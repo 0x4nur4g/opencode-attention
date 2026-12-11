@@ -26,6 +26,27 @@ import { DiscussRunner } from "./discuss.js"
 import { reconcileOnIdle } from "./catcher.js"
 
 const MAIN_DELEGATION_RE = /\b(main\s+(agent|model|session)|orchestrator)\b/i
+export const STALE_OTHER_MS = 48 * 60 * 60 * 1000
+const SESSION_META_TTL_MS = 60_000
+
+function isSessionNotFoundError(err: unknown): boolean {
+  const details = typeof err === "object" && err !== null ? (err as Record<string, unknown>) : {}
+  return (
+    details.status === 404 ||
+    details.statusCode === 404 ||
+    details.code === "NOT_FOUND" ||
+    details.code === "ENOENT" ||
+    (typeof details.message === "string" &&
+      /\b(not\s*found|does\s+not\s+exist|no\s+such\s+session|404|deleted|missing)\b/i.test(details.message))
+  )
+}
+
+interface SessionMeta {
+  fetchedAt: number
+  exists: boolean
+  archived: boolean
+  title?: string
+}
 
 function formatSubagentForRoot(messageText: string, originAgent?: string): string {
   const tag = `[from subagent: ${originAgent ?? "subagent"}]`
@@ -69,6 +90,7 @@ export async function setupAttention(ctx: ServerContext) {
   const postedIdsInTurn = new Map<string, Set<string>>() // sessionID -> item IDs posted via attention_post since last idle
   const caughtMessageIds = new Set<string>() // assistantMessageIDs already evaluated by idle catcher
   const rootCache = new Map<string, string>()
+  const sessionMetaCache = new Map<string, SessionMeta>()
 
   const emitChanged = async (payload: {
     sessionID: string
@@ -111,6 +133,68 @@ export async function setupAttention(ctx: ServerContext) {
     }
     rootCache.set(sessionID, sessionID)
     return { rootID: sessionID, isChild: false, agent: firstAgent }
+  }
+
+  async function inspectOtherSession(sessionID: string, now: number, bypassCache = false): Promise<SessionMeta> {
+    const cached = sessionMetaCache.get(sessionID)
+    if (!bypassCache && cached && now - cached.fetchedAt < SESSION_META_TTL_MS) return cached
+    try {
+      const info = await ctx.session.get({ sessionID })
+      const infoObj =
+        typeof info === "object" && info !== null ? (info as Record<string, unknown>) : {}
+      const timeObj =
+        typeof infoObj.time === "object" && infoObj.time !== null
+          ? (infoObj.time as Record<string, unknown>)
+          : undefined
+      const archived =
+        infoObj.archived === true ||
+        (timeObj?.archived !== undefined && timeObj.archived !== null)
+      const title = typeof infoObj.title === "string" ? infoObj.title.trim() : ""
+      const meta: SessionMeta = {
+        fetchedAt: now,
+        exists: true,
+        archived,
+        ...(title ? { title } : {}),
+      }
+      sessionMetaCache.set(sessionID, meta)
+      if (title) store.setSessionTitle(sessionID, title)
+      return meta
+    } catch (err) {
+      const meta: SessionMeta = { fetchedAt: now, exists: !isSessionNotFoundError(err), archived: false }
+      if (!meta.exists) sessionMetaCache.set(sessionID, meta)
+      return meta
+    }
+  }
+
+  async function classifyOtherSessions(
+    rootID: string,
+    maxAgeMs: number,
+    now: number,
+    bypassCache = false,
+  ): Promise<{
+    activeSessions: ReturnType<AttentionStore["otherSessionsWithOpen"]>
+    staleOtherCount: number
+    staleSessions: ReturnType<AttentionStore["otherSessionsWithOpen"]>
+  }> {
+    const candidates = store.otherSessionsWithOpen(rootID)
+    const inspected = await Promise.all(
+      candidates.map(async (candidate) => ({
+        candidate,
+        meta: await inspectOtherSession(candidate.sessionID, now, bypassCache),
+      })),
+    )
+    const activeSessions: ReturnType<AttentionStore["otherSessionsWithOpen"]> = []
+    const staleSessions: ReturnType<AttentionStore["otherSessionsWithOpen"]> = []
+    let staleOtherCount = 0
+    for (const { candidate, meta } of inspected) {
+      if (!meta.exists || meta.archived || now - (candidate.lastActivityAt ?? 0) > maxAgeMs) {
+        staleOtherCount += candidate.openCount
+        staleSessions.push(candidate)
+      } else {
+        activeSessions.push({ ...candidate, title: meta.title ?? candidate.title })
+      }
+    }
+    return { activeSessions, staleOtherCount, staleSessions }
   }
 
   function clearPendingClose(rootID: string, onlyItemID?: string): boolean {
@@ -463,6 +547,8 @@ export async function setupAttention(ctx: ServerContext) {
           if (msg) void enqueueDiscuss(rootID, msg.itemID, waitingID).catch(() => undefined)
         }
       }
+      const now = Date.now()
+      const { activeSessions, staleOtherCount } = await classifyOtherSessions(rootID, STALE_OTHER_MS, now)
       const snap: SessionSnapshot = {
         sessionID: rootID,
         open: store.listOpen(rootID),
@@ -470,11 +556,40 @@ export async function setupAttention(ctx: ServerContext) {
         chat: store.getChat(rootID),
         pendingClose: pendingCloseByRoot.get(rootID) ?? null,
         liveActivity: liveActivityByRoot.get(rootID) ?? {},
-        otherSessions: store.otherSessionsWithOpen(rootID),
-        now: Date.now(),
+        otherSessions: activeSessions,
+        staleOtherCount,
+        now,
       }
       // Guarantee strict JSON-only output (no own keys with `undefined` values) for OpenCode's RPC validator
       return JSON.parse(JSON.stringify(snap)) as Record<string, unknown>
+    },
+
+    clearStale: async (rawInput) => {
+      const input = rawInput as { sessionID: string; maxAgeMs?: number }
+      const { rootID } = await resolveRootSession(input.sessionID)
+      const maxAgeMs =
+        typeof input.maxAgeMs === "number" && Number.isFinite(input.maxAgeMs) && input.maxAgeMs >= 0
+          ? input.maxAgeMs
+          : STALE_OTHER_MS
+      const now = Date.now()
+      const { staleSessions } = await classifyOtherSessions(rootID, maxAgeMs, now, true)
+      let cleared = 0
+      for (const other of staleSessions) {
+        for (const item of store.listOpen(other.sessionID)) {
+          clearPendingClose(other.sessionID, item.id)
+          discuss.stopForItem(item.id)
+          store.putItem({
+            ...item,
+            status: "withdrawn",
+            withdrawnReason: "Cleared stale attention item",
+            withdrawnAt: new Date(now).toISOString(),
+            updatedAt: now,
+          })
+          cleared += 1
+        }
+      }
+      if (cleared > 0) await emitChanged({ sessionID: rootID, reason: "withdrawn" })
+      return { cleared }
     },
 
     answer: async (rawInput) => {
@@ -1026,12 +1141,15 @@ export async function setupAttention(ctx: ServerContext) {
           const d = ev.data as { sessionID?: string; id?: string; title?: string; session?: { id?: string; title?: string } }
           const sid = d.sessionID ?? d.session?.id ?? d.id
           const title = d.title ?? d.session?.title
+          if (sid) sessionMetaCache.delete(sid)
           if (sid && title) store.setSessionTitle(sid, title)
         } else if (ev.type === "session.deleted") {
-          const d = ev.data as { sessionID?: string }
-          if (d.sessionID) {
-            clearPendingClose(d.sessionID)
-            rootCache.delete(d.sessionID)
+          const d = ev.data as { sessionID?: string; id?: string; session?: { id?: string } }
+          const sid = d.sessionID ?? d.session?.id ?? d.id
+          if (sid) {
+            sessionMetaCache.delete(sid)
+            clearPendingClose(sid)
+            rootCache.delete(sid)
           }
         }
       }

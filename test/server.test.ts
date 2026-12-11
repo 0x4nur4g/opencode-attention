@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { resolveOptions, setupAttention } from "../src/index.js"
+import { resolveOptions, setupAttention, STALE_OTHER_MS } from "../src/index.js"
 import { resolveFastModel, stripHeavyVariant } from "../src/discuss.js"
 import { parseReconcileResponse } from "../src/catcher.js"
 import type { ModelSpec, SessionSnapshot } from "../src/types.js"
 import { ANSWER_LOG } from "../src/queue.js"
+import { AttentionStore } from "../src/store.js"
 
 const tempDirs: string[] = []
 function makeTempDir(): string {
@@ -34,7 +35,19 @@ interface MockPromptCall {
 function createMockContext(opts: {
   queueDir: string
   idleCatcherEnabled?: boolean
-  sessions?: Record<string, { id: string; parentID?: string; title?: string; agent?: string; model?: ModelSpec }>
+  sessions?: Record<
+    string,
+    {
+      id: string
+      parentID?: string
+      title?: string
+      agent?: string
+      model?: ModelSpec
+      archived?: boolean
+      time?: { archived?: number | string }
+    }
+  >
+  onSessionGet?: (sessionID: string) => void
   sessionContexts?: Record<string, any[]>
   discussReplyText?: string
   discussToolAttempt?: { tool: string; input: unknown }
@@ -107,6 +120,7 @@ function createMockContext(opts: {
     },
     session: {
       get: async ({ sessionID }: { sessionID: string }) => {
+        opts.onSessionGet?.(sessionID)
         const s = sessions[sessionID]
         if (!s) throw new Error("not found")
         return s
@@ -293,6 +307,250 @@ describe("opencode-attention server plugin", () => {
       expect(records).toHaveLength(1)
       expect(records[0].id).toBe("deploy-prod")
       expect(records[0].sent).toBe(true)
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("_titles.json persists titles with 0600 permissions and reloads them in a fresh setup", async () => {
+    const queueDir = makeTempDir()
+    const first = createMockContext({
+      queueDir,
+      sessions: {
+        ses_current: { id: "ses_current", title: "Current" },
+        ses_other: { id: "ses_other", title: "  Other Project  " },
+      },
+    })
+    const cleanupFirst = await setupAttention(first.ctx)
+    try {
+      await first.tools.get("attention_post").execute(
+        { id: "other-item", title: "Choose?", plainSummary: "Pick one.", options: ["A", "B"] },
+        { sessionID: "ses_other", agent: "build" },
+      )
+    } finally {
+      await cleanupFirst()
+    }
+
+    const titlesPath = join(queueDir, "_titles.json")
+    expect(existsSync(titlesPath)).toBe(true)
+    expect(statSync(titlesPath).mode & 0o777).toBe(0o600)
+    expect(JSON.parse(readFileSync(titlesPath, "utf8"))).toEqual({ ses_other: "Other Project" })
+
+    const second = createMockContext({
+      queueDir,
+      sessions: {
+        ses_current: { id: "ses_current", title: "Current" },
+        ses_other: { id: "ses_other" },
+      },
+    })
+    const cleanupSecond = await setupAttention(second.ctx)
+    try {
+      const snap = (await second.rpcHandlers.snapshot!({ sessionID: "ses_current" }, {})) as SessionSnapshot
+      expect(snap.otherSessions.map((session) => session.title)).toEqual(["Other Project"])
+    } finally {
+      await cleanupSecond()
+    }
+  })
+
+  test("setSessionTitle tightens permissions on an existing _titles.json", () => {
+    const queueDir = makeTempDir()
+    const titlesPath = join(queueDir, "_titles.json")
+    writeFileSync(titlesPath, JSON.stringify({ ses_other: "Old title" }), { mode: 0o644 })
+    chmodSync(titlesPath, 0o644)
+
+    const store = new AttentionStore(queueDir)
+    store.setSessionTitle("ses_other", "New title")
+
+    expect(JSON.parse(readFileSync(titlesPath, "utf8"))).toEqual({ ses_other: "New title" })
+    expect(statSync(titlesPath).mode & 0o777).toBe(0o600)
+  })
+
+  test("snapshot filters stale, archived, and deleted sessions, enriches titles, and caches session lookups", async () => {
+    const queueDir = makeTempDir()
+    const seed = createMockContext({
+      queueDir,
+      sessions: {
+        ses_current: { id: "ses_current", title: "Current" },
+        ses_active: { id: "ses_active", title: "Active" },
+        ses_archived_flag: { id: "ses_archived_flag", archived: true },
+        ses_archived_time: { id: "ses_archived_time", time: { archived: Date.now() } },
+        ses_stale: { id: "ses_stale", title: "Stale" },
+      },
+    })
+    const cleanupSeed = await setupAttention(seed.ctx)
+    try {
+      const post = seed.tools.get("attention_post")
+      for (const [sessionID, id] of [
+        ["ses_active", "active-one"],
+        ["ses_active", "active-two"],
+        ["ses_archived_flag", "archived-flag"],
+        ["ses_archived_time", "archived-time"],
+        ["ses_stale", "stale-item"],
+        ["ses_deleted", "deleted-item"],
+      ]) {
+        await post.execute(
+          { id, title: `Question ${id}`, plainSummary: "Choose.", options: ["A", "B"] },
+          { sessionID, agent: "build" },
+        )
+      }
+      const stalePath = join(queueDir, "ses_stale", "stale-item.json")
+      const stale = JSON.parse(readFileSync(stalePath, "utf8"))
+      const old = Date.now() - STALE_OTHER_MS - 1
+      writeFileSync(stalePath, JSON.stringify({ ...stale, createdAt: old, updatedAt: old }))
+    } finally {
+      await cleanupSeed()
+    }
+
+    const gets = new Map<string, number>()
+    const env = createMockContext({
+      queueDir,
+      sessions: {
+        ses_current: { id: "ses_current", title: "Current" },
+        ses_active: { id: "ses_active", title: "Real active title" },
+        ses_archived_flag: { id: "ses_archived_flag", archived: true },
+        ses_archived_time: { id: "ses_archived_time", time: { archived: Date.now() } },
+        ses_stale: { id: "ses_stale", title: "Stale" },
+      },
+      onSessionGet: (sessionID) => gets.set(sessionID, (gets.get(sessionID) ?? 0) + 1),
+    })
+    const cleanup = await setupAttention(env.ctx)
+    try {
+      const snap = (await env.rpcHandlers.snapshot!({ sessionID: "ses_current" }, {})) as SessionSnapshot
+      expect(snap.staleOtherCount).toBe(4)
+      expect(snap.otherSessions).toHaveLength(1)
+      expect(snap.otherSessions[0]).toMatchObject({
+        sessionID: "ses_active",
+        title: "Real active title",
+        openCount: 2,
+      })
+      const activeItems = ["active-one", "active-two"].map((id) =>
+        JSON.parse(readFileSync(join(queueDir, "ses_active", `${id}.json`), "utf8")),
+      )
+      expect(snap.otherSessions[0]?.lastActivityAt).toBe(
+        Math.max(...activeItems.map((item) => item.updatedAt || item.createdAt)),
+      )
+
+      const second = (await env.rpcHandlers.snapshot!({ sessionID: "ses_current" }, {})) as SessionSnapshot
+      expect(second.staleOtherCount).toBe(4)
+      for (const sessionID of [
+        "ses_active",
+        "ses_archived_flag",
+        "ses_archived_time",
+        "ses_stale",
+        "ses_deleted",
+      ]) {
+        expect(gets.get(sessionID)).toBe(1)
+      }
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("clearStale withdraws only stale other-session items and emits changed", async () => {
+    const queueDir = makeTempDir()
+    const seed = createMockContext({
+      queueDir,
+      sessions: {
+        ses_current: { id: "ses_current", title: "Current" },
+        ses_active: { id: "ses_active", title: "Active" },
+        ses_archived: { id: "ses_archived", archived: true },
+        ses_stale: { id: "ses_stale", title: "Stale" },
+      },
+    })
+    const cleanupSeed = await setupAttention(seed.ctx)
+    try {
+      const post = seed.tools.get("attention_post")
+      for (const [sessionID, id] of [
+        ["ses_current", "current-item"],
+        ["ses_active", "active-item"],
+        ["ses_archived", "archived-item"],
+        ["ses_stale", "stale-item"],
+        ["ses_deleted", "deleted-item"],
+      ]) {
+        await post.execute(
+          { id, title: `Question ${id}`, plainSummary: "Choose.", options: ["A", "B"] },
+          { sessionID, agent: "build" },
+        )
+      }
+      const stalePath = join(queueDir, "ses_stale", "stale-item.json")
+      const stale = JSON.parse(readFileSync(stalePath, "utf8"))
+      const old = Date.now() - STALE_OTHER_MS - 1
+      writeFileSync(stalePath, JSON.stringify({ ...stale, createdAt: old, updatedAt: old }))
+    } finally {
+      await cleanupSeed()
+    }
+
+    const env = createMockContext({
+      queueDir,
+      sessions: {
+        ses_current: { id: "ses_current", title: "Current" },
+        ses_active: { id: "ses_active", title: "Active" },
+        ses_archived: { id: "ses_archived", archived: true },
+        ses_stale: { id: "ses_stale", title: "Stale" },
+      },
+    })
+    const cleanup = await setupAttention(env.ctx)
+    try {
+      const result = await env.rpcHandlers.clearStale!({ sessionID: "ses_current" }, {})
+      expect(result).toEqual({ cleared: 3 })
+      const withdrawnItems: Array<[string, string]> = [
+        ["ses_archived", "archived-item"],
+        ["ses_stale", "stale-item"],
+        ["ses_deleted", "deleted-item"],
+      ]
+      for (const [sessionID, id] of withdrawnItems) {
+        expect(JSON.parse(readFileSync(join(queueDir, sessionID, `${id}.json`), "utf8")).status).toBe("withdrawn")
+      }
+      expect(JSON.parse(readFileSync(join(queueDir, "ses_current", "current-item.json"), "utf8")).status).toBe("open")
+      expect(JSON.parse(readFileSync(join(queueDir, "ses_active", "active-item.json"), "utf8")).status).toBe("open")
+      expect(env.rpcEvents.some((event) => event.type === "changed" && event.data.reason === "withdrawn")).toBe(true)
+
+      const snap = (await env.rpcHandlers.snapshot!({ sessionID: "ses_current" }, {})) as SessionSnapshot
+      expect(snap.staleOtherCount).toBe(0)
+      expect(snap.open.map((item) => item.id)).toEqual(["current-item"])
+      expect(snap.otherSessions.map((session) => session.sessionID)).toEqual(["ses_active"])
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("transient session lookup errors preserve recent other sessions while not-found errors can be cleared", async () => {
+    const queueDir = makeTempDir()
+    const seed = createMockContext({ queueDir })
+    const cleanupSeed = await setupAttention(seed.ctx)
+    try {
+      const post = seed.tools.get("attention_post")
+      for (const [sessionID, id] of [
+        ["ses_transient", "transient-item"],
+        ["ses_missing", "missing-item"],
+      ]) {
+        await post.execute(
+          { id, title: `Question ${id}`, plainSummary: "Choose.", options: ["A", "B"] },
+          { sessionID, agent: "build" },
+        )
+      }
+    } finally {
+      await cleanupSeed()
+    }
+
+    const env = createMockContext({
+      queueDir,
+      sessions: { ses_current: { id: "ses_current", title: "Current" } },
+      onSessionGet: (sessionID) => {
+        if (sessionID === "ses_transient") throw new Error("database busy")
+        if (sessionID === "ses_missing") throw new Error("not found")
+      },
+    })
+    const cleanup = await setupAttention(env.ctx)
+    try {
+      const snap = (await env.rpcHandlers.snapshot!({ sessionID: "ses_current" }, {})) as SessionSnapshot
+      expect(snap.otherSessions.map((session) => session.sessionID)).toEqual(["ses_transient"])
+      expect(snap.staleOtherCount).toBe(1)
+
+      const result = await env.rpcHandlers.clearStale!({ sessionID: "ses_current" }, {})
+      expect(result).toEqual({ cleared: 1 })
+      expect(JSON.parse(readFileSync(join(queueDir, "ses_transient", "transient-item.json"), "utf8")).status).toBe("open")
+      expect(JSON.parse(readFileSync(join(queueDir, "ses_missing", "missing-item.json"), "utf8")).status).toBe("withdrawn")
     } finally {
       await cleanup()
     }

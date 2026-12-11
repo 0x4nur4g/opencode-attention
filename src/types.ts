@@ -93,6 +93,7 @@ export interface OtherSessionSummary {
   title: string
   openCount: number
   blockingCount: number
+  lastActivityAt?: number
 }
 
 export interface SessionSnapshot {
@@ -103,6 +104,7 @@ export interface SessionSnapshot {
   pendingClose: PendingClose | null
   liveActivity: Record<string, string>
   otherSessions: OtherSessionSummary[]
+  staleOtherCount?: number
   now: number
 }
 

@@ -4,7 +4,7 @@ import { testRender, useRenderer } from "@opentui/solid"
 import type { InputRenderable } from "@opentui/core"
 import { createSignal } from "solid-js"
 import tuiPlugin from "../src/tui.js"
-import type { QueueItem } from "../src/types.js"
+import type { ChatMessage, OtherSessionSummary, PendingClose, QueueItem } from "../src/types.js"
 
 const themeColor = "#ffffff"
 const mockTheme: any = {
@@ -46,15 +46,28 @@ interface HarnessOptions {
   initialOpen: QueueItem[]
   /** Whether host `pane.focus.left` exists and focuses the normal chat prompt. */
   hostPaneFocusLeftMode?: "full" | "pane-only" | "unavailable"
+  otherSessions?: OtherSessionSummary[]
+  staleOtherCount?: number
+  sessionTitles?: Record<string, string>
+  panelWidth?: number
+  height?: number
+  renderWidth?: number
+  panelOpen?: boolean
+  pendingClose?: PendingClose | null
+  chat?: ChatMessage[]
 }
 
 async function mountHarness(opts: HarnessOptions) {
   let openItems = [...opts.initialOpen]
   const closedItems: QueueItem[] = []
+  const otherSessions = [...(opts.otherSessions ?? [])]
+  let staleOtherCount = opts.staleOtherCount ?? 0
+  const clearStaleCalls: Array<{ sessionID: string; maxAgeMs?: number }> = []
   let changedCb: ((ev: any) => void) | undefined
   let panelSlot: ((panel: any) => any) | undefined
   let chatInput: InputRenderable | undefined
   let hostPanelWrapper: any
+  let panelOpen = opts.panelOpen ?? true
   const layers: Array<() => any> = []
   const dispatched: string[] = []
   const [panelFocused, setPanelFocused] = createSignal(false)
@@ -75,12 +88,19 @@ async function mountHarness(opts: HarnessOptions) {
             sessionID: "s1",
             open: openItems,
             closed: closedItems,
-            chat: [],
-            pendingClose: null,
+            chat: opts.chat ?? [],
+            pendingClose: opts.pendingClose ?? null,
             liveActivity: {},
-            otherSessions: [],
+            otherSessions,
+            staleOtherCount,
             now: Date.now(),
           }),
+          clearStale: async (args: { sessionID: string; maxAgeMs?: number }) => {
+            clearStaleCalls.push(args)
+            const cleared = staleOtherCount
+            staleOtherCount = 0
+            return { cleared }
+          },
           answer: async ({ itemID, answer }: { itemID: string; answer: string }) => {
             const idx = openItems.findIndex((i) => i.id === itemID)
             if (idx < 0) return { ok: false, error: "not found" }
@@ -109,7 +129,10 @@ async function mountHarness(opts: HarnessOptions) {
       data: {
         on: () => () => {},
         session: {
-          get: () => ({ location: { directory: "/tmp" } }),
+          get: (sessionID: string) => ({
+            location: { directory: "/tmp" },
+            ...(opts.sessionTitles?.[sessionID] ? { title: opts.sessionTitles[sessionID] } : {}),
+          }),
           sync: async () => {},
           family: () => ["s1"],
           permission: { list: () => [] },
@@ -136,9 +159,15 @@ async function mountHarness(opts: HarnessOptions) {
         dialog: { confirm: async () => true, prompt: async () => "" },
         router: { current: () => ({ type: "session", sessionID: "s1" }), navigate: () => {} },
         panel: {
-          current: () => ({ name: "attention.panel", sessionID: "s1" }),
-          open: () => true,
-          close: () => setPanelFocused(false),
+          current: () => panelOpen ? ({ name: "attention.panel", sessionID: "s1" }) : undefined,
+          open: () => {
+            panelOpen = true
+            return true
+          },
+          close: () => {
+            panelOpen = false
+            setPanelFocused(false)
+          },
         },
         slot: (claim: any) => {
           if (claim.append === "session.panel") panelSlot = claim.render
@@ -152,7 +181,7 @@ async function mountHarness(opts: HarnessOptions) {
     const panelInput = {
       name: "attention.panel",
       sessionID: "s1",
-      width: 50,
+      width: opts.panelWidth ?? 50,
       get presentation() {
         return presentation()
       },
@@ -165,13 +194,20 @@ async function mountHarness(opts: HarnessOptions) {
         if (chatInput?.focused) chatInput.blur()
         hostPanelWrapper?.focus?.()
       },
-      close: () => setPanelFocused(false),
+      close: () => {
+        panelOpen = false
+        setPanelFocused(false)
+      },
       toggleFullscreen: () => setPresentation((p) => (p === "fullscreen" ? "panel" : "fullscreen")),
     }
 
     return (
       <box flexDirection="row" width="100%" height="100%">
-        <box flexDirection="column" width={30} height="100%">
+        <box
+          flexDirection="column"
+          width={opts.renderWidth === undefined ? 30 : Math.max(0, opts.renderWidth - (opts.panelWidth ?? opts.renderWidth))}
+          height="100%"
+        >
           <input
             ref={(el) => {
               chatInput = el
@@ -193,7 +229,7 @@ async function mountHarness(opts: HarnessOptions) {
         </box>
       </box>
     )
-  }, { width: 100, height: 30 })
+  }, { width: opts.renderWidth ?? 100, height: opts.height ?? 30 })
 
   // Start with user focused in normal chat prompt (the realistic starting state)
   chatInput?.focus()
@@ -225,11 +261,15 @@ async function mountHarness(opts: HarnessOptions) {
     get panelFocused() {
       return panelFocused()
     },
+    get panelOpen() {
+      return panelOpen
+    },
     get presentation() {
       return presentation()
     },
     setPresentation,
     dispatched,
+    clearStaleCalls,
     emitChanged(data: Record<string, unknown>) {
       changedCb?.({ data })
     },
@@ -409,14 +449,14 @@ describe("TUI attention focus return", () => {
     }
   })
 
-  test("renders universal [D] Dismiss button on a normal non-auto-captured open item", async () => {
+  test("renders a quiet Dismiss (D) action on a normal open item", async () => {
     const h = await mountHarness({
       initialOpen: [makeItem({ id: "normal-1", title: "Normal decision" })],
       hostPaneFocusLeftMode: "full",
     })
     try {
       const frame = h.tr.captureCharFrame()
-      expect(frame).toContain("[D] Dismiss")
+      expect(frame).toContain("Dismiss (D)")
     } finally {
       h.dispose()
     }
@@ -463,6 +503,214 @@ describe("TUI attention focus return", () => {
       expect(h.dispatched).toContain("pane.focus.left")
       expect(h.panelFocused).toBe(false)
       expect(h.chatInput.focused).toBe(true)
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("keeps Focus compact at 56 columns with many other sessions", async () => {
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "quiet", title: "A quiet question", urgency: "low" })],
+      otherSessions: Array.from({ length: 15 }, (_, index) => ({
+        sessionID: `ses_fixture_${index + 1}`,
+        title: `Other task ${index + 1}`,
+        openCount: 1,
+        blockingCount: index % 3 === 0 ? 1 : 0,
+      })),
+      panelWidth: 56,
+      renderWidth: 56,
+      height: 36,
+    })
+    try {
+      const frame = h.tr.captureCharFrame()
+      expect(frame).not.toContain("ses_")
+      expect(frame).not.toContain("Elsewhere:")
+      expect(frame).not.toMatch(/[┌┐└┘]/)
+      expect(frame).toContain("1 open")
+      expect(frame).not.toContain("blocking")
+      expect(frame).toContain("Inbox · 15")
+      expect(frame).toContain("›")
+      expect(frame).toContain("Ask, refine, or add context…")
+      expect(frame).toContain("[e] Explain simply")
+
+      const lines = frame.split("\n")
+      const chipLines = lines.filter((line) =>
+        ["[e] Explain simply", "What happens if I pick 1?", "Is this reversible?", "Check the code for this"].some(
+          (label) => line.includes(label),
+        ),
+      )
+      expect(chipLines.length).toBeGreaterThan(0)
+      for (const line of chipLines) {
+        expect(line).not.toMatch(/\]Explain|\?Is this|reversible\?Check/)
+      }
+
+      await h.clickInPanel()
+      const armedFrame = h.tr.captureCharFrame()
+      const header = armedFrame.split("\n").find((line) => line.includes("ATTENTION"))
+      expect(header).toContain("Inbox · 15")
+      expect(armedFrame).toContain("1-9 pick · c chat · e explain · s snooze · D dismiss")
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("shows the current session's blocking count in the header", async () => {
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "blocking", title: "Needs attention", urgency: "blocking" })],
+    })
+    try {
+      expect(h.tr.captureCharFrame()).toContain("· 1 blocking")
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("Inbox resolves session titles and clears stale sessions", async () => {
+    const h = await mountHarness({
+      initialOpen: [],
+      otherSessions: [
+        { sessionID: "ses_resolved", title: "Raw session title", openCount: 2, blockingCount: 1 },
+        { sessionID: "ses_fallback", title: "Fallback title", openCount: 1, blockingCount: 0 },
+      ],
+      staleOtherCount: 4,
+      sessionTitles: { ses_resolved: "Resolved session title" },
+    })
+    try {
+      await h.clickInPanel()
+      h.runPanelCommand("attention.view")
+      await h.tr.renderOnce()
+      let frame = h.tr.captureCharFrame()
+      expect(frame).toContain("Resolved session")
+      expect(frame).toContain("Fallback title")
+      expect(frame).not.toContain("ses_resolved")
+      expect(frame).not.toContain("ses_fallback")
+      expect(frame).toContain("[Clear 4 stale]")
+
+      const row = frame.split("\n").findIndex((line) => line.includes("[Clear 4 stale]"))
+      expect(row).toBeGreaterThanOrEqual(0)
+      const column = frame.split("\n")[row]!.indexOf("[Clear") + 2
+      await h.tr.mockMouse.click(column, row)
+      await Bun.sleep(50)
+      await h.tr.renderOnce()
+
+      expect(h.clearStaleCalls).toEqual([{ sessionID: "s1" }])
+      frame = h.tr.captureCharFrame()
+      expect(frame).not.toContain("[Clear 4 stale]")
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("Inbox shows and clears stale sessions when there are no other sessions", async () => {
+    const h = await mountHarness({
+      initialOpen: [],
+      otherSessions: [],
+      staleOtherCount: 4,
+    })
+    try {
+      await h.clickInPanel()
+      h.runPanelCommand("attention.view")
+      await h.tr.renderOnce()
+      let frame = h.tr.captureCharFrame()
+      expect(frame).toContain("[Clear 4 stale]")
+
+      const row = frame.split("\n").findIndex((line) => line.includes("[Clear 4 stale]"))
+      expect(row).toBeGreaterThanOrEqual(0)
+      const column = frame.split("\n")[row]!.indexOf("[Clear") + 2
+      await h.tr.mockMouse.click(column, row)
+      await Bun.sleep(50)
+      await h.tr.renderOnce()
+
+      expect(h.clearStaleCalls).toEqual([{ sessionID: "s1" }])
+      frame = h.tr.captureCharFrame()
+      expect(frame).not.toContain("[Clear 4 stale]")
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("keeps pending close and DISCUSS thread bubbles free of four-sided box corners", async () => {
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "thread-item", title: "Threaded decision" })],
+      height: 60,
+      pendingClose: {
+        token: "close-token",
+        itemID: "thread-item",
+        decision: "Yes",
+        context: "Accepted from DISCUSS",
+        dueAt: Date.now() + 5000,
+      },
+      chat: [
+        {
+          id: "you-1",
+          kind: "you",
+          itemID: "thread-item",
+          text: "Please check this.",
+          at: Date.now(),
+          status: "answered",
+        },
+        {
+          id: "assistant-1",
+          kind: "assistant",
+          itemID: "thread-item",
+          text: "The source is consistent.",
+          at: Date.now(),
+          checked: ["source checked"],
+        },
+        {
+          id: "sent-1",
+          kind: "sent",
+          itemID: "thread-item",
+          title: "Sent to session",
+          text: "Review the selected option.",
+          at: Date.now(),
+          count: 1,
+        },
+      ],
+    })
+    try {
+      const frame = h.tr.captureCharFrame()
+      expect(frame).toContain("Closing:")
+      expect(frame).toContain("You")
+      expect(frame).toContain("Partner")
+      expect(frame).toContain("Checked: source checked")
+      expect(frame).toContain("Sent to session")
+      expect(frame).not.toMatch(/[┌┐└┘]/)
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("posted arrival opens a closed panel without stealing chat focus or arming shortcuts", async () => {
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "arrival", title: "New arrival" })],
+      panelOpen: false,
+    })
+    try {
+      expect(h.panelOpen).toBe(false)
+      expect(h.chatInput.focused).toBe(true)
+
+      h.emitChanged({
+        sessionID: "s1",
+        reason: "posted",
+        itemID: "arrival",
+        title: "New arrival",
+        urgency: "normal",
+      })
+      await Bun.sleep(60)
+      await h.tr.renderOnce()
+
+      expect(h.panelOpen).toBe(true)
+      expect(h.chatInput.focused).toBe(true)
+      expect(h.panelFocused).toBe(false)
+
+      h.runPanelCommand("attention.fullscreen")
+      expect(h.presentation).toBe("panel")
+
+      await h.clickInPanel()
+      expect(h.panelFocused).toBe(true)
+      h.runPanelCommand("attention.fullscreen")
+      expect(h.presentation).toBe("fullscreen")
     } finally {
       h.dispose()
     }

@@ -48,7 +48,22 @@ export class AttentionStore {
     return join(this.sessionDir(rootSessionID), "_chat.json")
   }
 
+  private titlesPath(): string {
+    return join(this.rootDir, "_titles.json")
+  }
+
   private loadAllFromDisk(): void {
+    try {
+      const raw: unknown = JSON.parse(readFileSync(this.titlesPath(), "utf8"))
+      if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
+        for (const [rootID, title] of Object.entries(raw)) {
+          if (typeof title === "string" && title.trim()) this.titlesByRoot.set(rootID, title.trim())
+        }
+      }
+    } catch {
+      // ignore missing or corrupt title file
+    }
+
     let entries: string[]
     try {
       entries = readdirSync(this.rootDir)
@@ -57,7 +72,7 @@ export class AttentionStore {
     }
     const now = Date.now()
     for (const entry of entries) {
-      if (entry === ANSWER_LOG || entry.startsWith(".")) continue
+      if (entry === ANSWER_LOG || entry === "_titles.json" || entry.startsWith(".")) continue
       const dir = join(this.rootDir, entry)
       let files: string[]
       try {
@@ -144,7 +159,16 @@ export class AttentionStore {
   }
 
   setSessionTitle(rootSessionID: string, title: string): void {
-    if (title.trim()) this.titlesByRoot.set(rootSessionID, title.trim())
+    const trimmed = title.trim()
+    if (!trimmed || this.titlesByRoot.get(rootSessionID) === trimmed) return
+    this.titlesByRoot.set(rootSessionID, trimmed)
+    const path = this.titlesPath()
+    this.writeJson(path, Object.fromEntries(this.titlesByRoot))
+    try {
+      chmodSync(path, 0o600)
+    } catch {
+      // best-effort permission tightening
+    }
   }
 
   getItem(rootSessionID: string, itemID: string): QueueItem | undefined {
@@ -188,10 +212,13 @@ export class AttentionStore {
       if (rootID === excludeRootSessionID) continue
       let openCount = 0
       let blockingCount = 0
+      let lastActivityAt: number | undefined
       for (const item of map.values()) {
         if (item.status === "open") {
           openCount += 1
           if (item.urgency === "blocking") blockingCount += 1
+          const activityAt = item.updatedAt || item.createdAt
+          if (lastActivityAt === undefined || activityAt > lastActivityAt) lastActivityAt = activityAt
         }
       }
       if (openCount > 0) {
@@ -200,10 +227,16 @@ export class AttentionStore {
           title: this.titlesByRoot.get(rootID) ?? rootID.slice(0, 12),
           openCount,
           blockingCount,
+          lastActivityAt,
         })
       }
     }
-    return out.sort((a, b) => b.blockingCount - a.blockingCount || b.openCount - a.openCount)
+    return out.sort(
+      (a, b) =>
+        b.blockingCount - a.blockingCount ||
+        b.openCount - a.openCount ||
+        (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0),
+    )
   }
 
   getChat(rootSessionID: string): ChatMessage[] {

@@ -246,6 +246,7 @@ function parseOtherSession(value: unknown): OtherSessionSummary | undefined {
     title: value.title,
     openCount: value.openCount,
     blockingCount: value.blockingCount,
+    ...(isNumber(value.lastActivityAt) ? { lastActivityAt: value.lastActivityAt } : {}),
   }
 }
 
@@ -277,6 +278,7 @@ function parseSnapshot(value: unknown): SessionSnapshot | undefined {
     pendingClose,
     liveActivity,
     otherSessions: parseArray(value.otherSessions, parseOtherSession),
+    ...(isNumber(value.staleOtherCount) ? { staleOtherCount: value.staleOtherCount } : {}),
     now: isNumber(value.now) ? value.now : Date.now(),
   }
 }
