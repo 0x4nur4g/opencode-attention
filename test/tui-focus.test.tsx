@@ -53,6 +53,7 @@ interface HarnessOptions {
   height?: number
   renderWidth?: number
   panelOpen?: boolean
+  mountFooter?: boolean
   pendingClose?: PendingClose | null
   chat?: ChatMessage[]
   options?: Record<string, unknown>
@@ -68,6 +69,7 @@ async function mountHarness(opts: HarnessOptions) {
   const clearStaleCalls: Array<{ sessionID: string; maxAgeMs?: number }> = []
   let changedCb: ((ev: any) => void) | undefined
   let panelSlot: ((panel: any) => any) | undefined
+  let footerSlot: ((panel: any) => any) | undefined
   let chatInput: InputRenderable | undefined
   let hostPanelWrapper: any
   const [panelOpen, setPanelOpen] = createSignal(opts.panelOpen ?? true)
@@ -187,6 +189,7 @@ async function mountHarness(opts: HarnessOptions) {
         },
         slot: (claim: any) => {
           if (claim.append === "session.panel") panelSlot = claim.render
+          if (claim.append === "prompt.footer.status") footerSlot = claim.render
           return () => {}
         },
       },
@@ -233,6 +236,7 @@ async function mountHarness(opts: HarnessOptions) {
             value=""
             placeholder="Normal chat"
           />
+          {opts.mountFooter ? footerSlot?.({ sessionID: "s1" }) : null}
         </box>
         <box
           ref={(el) => {
@@ -310,6 +314,90 @@ async function mountHarness(opts: HarnessOptions) {
 }
 
 describe("TUI attention focus return", () => {
+  test("footer badge shows the local count without an other suffix", async () => {
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "local", title: "Local decision" })],
+      otherSessions: [],
+      panelOpen: false,
+      mountFooter: true,
+    })
+    try {
+      const frame = h.tr.captureCharFrame()
+      expect(frame).toContain("● Attention: 1")
+      expect(frame).not.toContain("other")
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("footer badge separates local and other counts and opens Focus when clicked", async () => {
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "local", title: "Local decision" })],
+      otherSessions: [
+        { sessionID: "other-a", title: "Other session A", openCount: 2, blockingCount: 0 },
+        { sessionID: "other-b", title: "Other session B", openCount: 1, blockingCount: 0 },
+      ],
+      panelOpen: false,
+      mountFooter: true,
+    })
+    try {
+      let frame = h.tr.captureCharFrame()
+      expect(frame).toContain("● Attention: 1 (+3 other)")
+      expect(frame).not.toContain("Attention: 4")
+      expect(frame).not.toContain("4 (+3 other)")
+
+      const lines = frame.split("\n")
+      const badgeRow = lines.findIndex((line) => line.includes("Attention:"))
+      expect(badgeRow).toBeGreaterThanOrEqual(0)
+      const badgeColumn = lines[badgeRow]!.indexOf("Attention:") + 2
+      await h.tr.mockMouse.click(badgeColumn, badgeRow)
+      await Bun.sleep(60)
+      await h.tr.renderOnce()
+
+      expect(h.panelOpen).toBe(true)
+      frame = h.tr.captureCharFrame()
+      expect(frame).toContain("Local decision")
+      expect(frame).not.toContain("OTHER SESSIONS")
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("footer badge shows other-only count and opens Inbox when clicked", async () => {
+    const h = await mountHarness({
+      initialOpen: [],
+      otherSessions: [
+        { sessionID: "other-a", title: "Other session A", openCount: 2, blockingCount: 0 },
+        { sessionID: "other-b", title: "Other session B", openCount: 1, blockingCount: 0 },
+      ],
+      panelOpen: false,
+      mountFooter: true,
+    })
+    try {
+      let frame = h.tr.captureCharFrame()
+      expect(frame).toContain("● Attention: 3 other")
+      expect(frame).not.toContain("3 (+3 other)")
+      expect(frame).not.toContain("(+3 other)")
+
+      const lines = frame.split("\n")
+      const badgeRow = lines.findIndex((line) => line.includes("Attention:"))
+      expect(badgeRow).toBeGreaterThanOrEqual(0)
+      const badgeColumn = lines[badgeRow]!.indexOf("Attention:") + 2
+      await h.tr.mockMouse.click(badgeColumn, badgeRow)
+      await Bun.sleep(60)
+      await h.tr.renderOnce()
+
+      expect(h.panelOpen).toBe(true)
+      frame = h.tr.captureCharFrame()
+      expect(frame).toContain("OTHER SESSIONS")
+      expect(frame).toContain("Other session A")
+      expect(frame).toContain("Other session B")
+      expect(frame).not.toContain("You're all caught up")
+    } finally {
+      h.dispose()
+    }
+  })
+
   test("stays in panel after answering 1 of 2 items, then returns focus to normal chat once answered and empty", async () => {
     const h = await mountHarness({
       initialOpen: [

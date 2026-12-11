@@ -2358,7 +2358,12 @@ export default Plugin.define({
               <Clickable
                 paddingX={props.sidebar ? 1 : 0}
                 hoverBg={theme.background.raised.high}
-                onActivate={() => openPanel(false)}
+                onActivate={() => {
+                  if (!props.sidebar && localCount() === 0 && otherCount() > 0) {
+                    setState("viewMode", props.sessionID, "inbox")
+                  }
+                  openPanel(false)
+                }}
               >
                 {props.sidebar ? (
                   <text
@@ -2373,8 +2378,11 @@ export default Plugin.define({
                     selectable={false}
                     fg={blockingCount() > 0 ? theme.text.feedback.error.base : theme.text.feedback.warning.base}
                   >
-                    ● Attention: {totalCount()}
-                    {otherCount() > 0 ? ` (+${otherCount()} other)` : ""}
+                    {localCount() === 0
+                      ? `● Attention: ${otherCount()} other`
+                      : otherCount() > 0
+                        ? `● Attention: ${localCount()} (+${otherCount()} other)`
+                        : `● Attention: ${localCount()}`}
                   </text>
                 )}
               </Clickable>
