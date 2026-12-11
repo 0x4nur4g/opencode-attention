@@ -19,7 +19,7 @@ In long or autonomous sessions, routine tool output buries the 5% of things that
   - One-key **`Explain simply` (`e`)** translates jargon-heavy cards into plain English after checking referenced files, commits, and issues.
   - Runs inside an isolated, archived scratch session (removed immediately after replying — never leaks into or wakes the main session) enforced by both session permissions and a strict read-only tool/shell/secret-file/Cypher guard (blocks reading OpenCode/auth/hosts/service configs in DISCUSS).
   - **Quote-verified auto-close + 5s Undo:** When your own words in chat give a decision, the plugin verifies the closing quote verbatim against your messages and starts a 5-second countdown with `Undo` (`u`) before sending `[attention:<id>] <decision>` + `[PANE MODEL] RELEVANT CONTEXT` + the full attributed chat (`[OWNER]` lines are never truncated).
-- **Fast triage ergonomics:** Focus view (`1`–`9`, `a`, `t`, `e`, `s` snooze, `d` details, `Shift+D` / `[Dismiss]` to silently dismiss any stale/obsolete item without messaging the main session, `c` chat) + Inbox view (`i`) with urgency groups, `Batch-Ack` (`Shift+A`) for safe FYIs, auto-advance to next open item, and closed-item history.
+- **Fast triage ergonomics:** Focus view (`1`–`9`, `a`, `t`, `e`, `s` snooze, `d` details, `Shift+D` / `[Dismiss]` to silently dismiss any stale/obsolete item without messaging the main session, `c` chat) + Inbox view (`i`) with urgency groups, `Batch-Ack` (`Shift+A`) for safe FYIs, auto-advance to next open item, and closed-item history; the panel auto-closes when the last open item is cleared (configurable via `autoCloseWhenEmpty`).
 - **Durable audit log & redaction:** Every answer and rollback is appended to `<queueDir>/answers-log.jsonl` (`0600`) with credential tokens redacted from persisted logs while still delivering pasted tokens to the live session.
 
 ## Install
@@ -55,6 +55,7 @@ All options are optional:
       "options": {
         "queueDir": "~/.local/share/opencode/attention",
         "autoOpenPanel": true,
+        "autoCloseWhenEmpty": true,
         "notifyOnArrival": true,
         "discuss": {
           "model": "openai/gpt-6-luna-fast#max",

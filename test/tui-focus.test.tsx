@@ -2,7 +2,7 @@
 import { describe, expect, test } from "bun:test"
 import { testRender, useRenderer } from "@opentui/solid"
 import type { InputRenderable } from "@opentui/core"
-import { createSignal } from "solid-js"
+import { Show, createSignal, getOwner, onCleanup } from "solid-js"
 import tuiPlugin from "../src/tui.js"
 import type { ChatMessage, OtherSessionSummary, PendingClose, QueueItem } from "../src/types.js"
 
@@ -55,6 +55,9 @@ interface HarnessOptions {
   panelOpen?: boolean
   pendingClose?: PendingClose | null
   chat?: ChatMessage[]
+  options?: Record<string, unknown>
+  blurChatOnClose?: boolean
+  onBeforeSnapshot?: () => Promise<void> | void
 }
 
 async function mountHarness(opts: HarnessOptions) {
@@ -67,7 +70,8 @@ async function mountHarness(opts: HarnessOptions) {
   let panelSlot: ((panel: any) => any) | undefined
   let chatInput: InputRenderable | undefined
   let hostPanelWrapper: any
-  let panelOpen = opts.panelOpen ?? true
+  const [panelOpen, setPanelOpen] = createSignal(opts.panelOpen ?? true)
+  let closeCalls = 0
   const layers: Array<() => any> = []
   const dispatched: string[] = []
   const [panelFocused, setPanelFocused] = createSignal(false)
@@ -78,27 +82,31 @@ async function mountHarness(opts: HarnessOptions) {
   const tr = await testRender(() => {
     const renderer = useRenderer()
     const ctx: any = {
-      options: { autoOpenPanel: true, notifyOnArrival: false },
+      options: { autoOpenPanel: true, notifyOnArrival: false, ...opts.options },
       location: { directory: "/tmp" },
       renderer,
       theme: mockTheme,
       client: {
         rpc: () => ({
-          snapshot: async () => ({
-            sessionID: "s1",
-            open: openItems,
-            closed: closedItems,
-            chat: opts.chat ?? [],
-            pendingClose: opts.pendingClose ?? null,
-            liveActivity: {},
-            otherSessions,
-            staleOtherCount,
-            now: Date.now(),
-          }),
+          snapshot: async () => {
+            await opts.onBeforeSnapshot?.()
+            return {
+              sessionID: "s1",
+              open: openItems,
+              closed: closedItems,
+              chat: opts.chat ?? [],
+              pendingClose: opts.pendingClose ?? null,
+              liveActivity: {},
+              otherSessions,
+              staleOtherCount,
+              now: Date.now(),
+            }
+          },
           clearStale: async (args: { sessionID: string; maxAgeMs?: number }) => {
             clearStaleCalls.push(args)
             const cleared = staleOtherCount
             staleOtherCount = 0
+            changedCb?.({ data: { sessionID: args.sessionID, reason: "withdrawn" } })
             return { cleared }
           },
           answer: async ({ itemID, answer }: { itemID: string; answer: string }) => {
@@ -144,6 +152,12 @@ async function mountHarness(opts: HarnessOptions) {
       keymap: {
         layer: (factory: () => any) => {
           layers.push(factory)
+          if (getOwner()) {
+            onCleanup(() => {
+              const i = layers.indexOf(factory)
+              if (i >= 0) layers.splice(i, 1)
+            })
+          }
         },
         commands: () => (mode === "unavailable" ? [] : [{ id: "pane.focus.left", run: () => {} }]),
         dispatch: (id: string) => {
@@ -159,13 +173,15 @@ async function mountHarness(opts: HarnessOptions) {
         dialog: { confirm: async () => true, prompt: async () => "" },
         router: { current: () => ({ type: "session", sessionID: "s1" }), navigate: () => {} },
         panel: {
-          current: () => panelOpen ? ({ name: "attention.panel", sessionID: "s1" }) : undefined,
+          current: () => panelOpen() ? ({ name: "attention.panel", sessionID: "s1" }) : undefined,
           open: () => {
-            panelOpen = true
+            setPanelOpen(true)
             return true
           },
           close: () => {
-            panelOpen = false
+            closeCalls += 1
+            if (opts.blurChatOnClose && chatInput?.focused) chatInput.blur()
+            setPanelOpen(false)
             setPanelFocused(false)
           },
         },
@@ -195,7 +211,9 @@ async function mountHarness(opts: HarnessOptions) {
         hostPanelWrapper?.focus?.()
       },
       close: () => {
-        panelOpen = false
+        closeCalls += 1
+        if (opts.blurChatOnClose && chatInput?.focused) chatInput.blur()
+        setPanelOpen(false)
         setPanelFocused(false)
       },
       toggleFullscreen: () => setPresentation((p) => (p === "fullscreen" ? "panel" : "fullscreen")),
@@ -225,7 +243,7 @@ async function mountHarness(opts: HarnessOptions) {
           flexGrow={1}
           height="100%"
         >
-          {panelSlot?.(panelInput)}
+          <Show when={panelOpen()}>{panelSlot?.(panelInput)}</Show>
         </box>
       </box>
     )
@@ -262,7 +280,13 @@ async function mountHarness(opts: HarnessOptions) {
       return panelFocused()
     },
     get panelOpen() {
-      return panelOpen
+      return panelOpen()
+    },
+    get closeCalls() {
+      return closeCalls
+    },
+    resetCloseCalls() {
+      closeCalls = 0
     },
     get presentation() {
       return presentation()
@@ -309,6 +333,8 @@ describe("TUI attention focus return", () => {
       await h.tr.renderOnce()
       expect(h.openItems.map((i) => i.id)).toEqual(["q2"])
       expect(h.panelFocused).toBe(true)
+      expect(h.panelOpen).toBe(true)
+      expect(h.closeCalls).toBe(0)
       expect(h.dispatched).toEqual([])
 
       // Answer item 2 of 2 (last item) -> queue is now empty, focus returns to normal chat!
@@ -316,6 +342,8 @@ describe("TUI attention focus return", () => {
       await Bun.sleep(60)
       await h.tr.renderOnce()
       expect(h.openItems).toHaveLength(0)
+      expect(h.panelOpen).toBe(false)
+      expect(h.closeCalls).toBe(1)
       expect(h.dispatched).toContain("pane.focus.left")
       expect(h.panelFocused).toBe(false)
       expect(h.chatInput.focused).toBe(true)
@@ -345,6 +373,8 @@ describe("TUI attention focus return", () => {
       await Bun.sleep(60)
       await h.tr.renderOnce()
       expect(h.openItems).toHaveLength(0)
+      expect(h.panelOpen).toBe(false)
+      expect(h.closeCalls).toBe(1)
       expect(h.panelFocused).toBe(false)
       expect(h.chatInput.focused).toBe(true)
     } finally {
@@ -368,6 +398,8 @@ describe("TUI attention focus return", () => {
       await h.tr.renderOnce()
 
       expect(h.dispatched).toContain("pane.focus.left")
+      expect(h.panelOpen).toBe(false)
+      expect(h.closeCalls).toBe(1)
       expect(h.panelFocused).toBe(false)
       expect(h.chatInput.focused).toBe(true)
     } finally {
@@ -394,6 +426,8 @@ describe("TUI attention focus return", () => {
 
       expect(h.openItems).toHaveLength(0)
       expect(h.presentation).toBe("panel")
+      expect(h.panelOpen).toBe(false)
+      expect(h.closeCalls).toBe(1)
       expect(h.panelFocused).toBe(false)
       expect(h.chatInput.focused).toBe(true)
     } finally {
@@ -420,6 +454,8 @@ describe("TUI attention focus return", () => {
       await h.tr.renderOnce()
 
       expect(h.openItems).toHaveLength(0)
+      expect(h.panelOpen).toBe(false)
+      expect(h.closeCalls).toBe(1)
       expect(h.dispatched).toContain("pane.focus.left")
       expect(h.panelFocused).toBe(false)
       expect(h.chatInput.focused).toBe(true)
@@ -442,6 +478,8 @@ describe("TUI attention focus return", () => {
       await Bun.sleep(60)
       await h.tr.renderOnce()
 
+      expect(h.panelOpen).toBe(false)
+      expect(h.closeCalls).toBe(1)
       expect(h.dispatched).toEqual([])
       expect(h.chatInput.focused).toBe(true)
     } finally {
@@ -477,6 +515,8 @@ describe("TUI attention focus return", () => {
       await h.tr.renderOnce()
 
       expect(h.openItems).toHaveLength(0)
+      expect(h.panelOpen).toBe(false)
+      expect(h.closeCalls).toBe(1)
       expect(h.dispatched).toContain("pane.focus.left")
       expect(h.panelFocused).toBe(false)
       expect(h.chatInput.focused).toBe(true)
@@ -501,6 +541,8 @@ describe("TUI attention focus return", () => {
       await h.tr.renderOnce()
 
       expect(h.dispatched).toContain("pane.focus.left")
+      expect(h.panelOpen).toBe(false)
+      expect(h.closeCalls).toBe(1)
       expect(h.panelFocused).toBe(false)
       expect(h.chatInput.focused).toBe(true)
     } finally {
@@ -594,6 +636,8 @@ describe("TUI attention focus return", () => {
       await h.tr.renderOnce()
 
       expect(h.clearStaleCalls).toEqual([{ sessionID: "s1" }])
+      expect(h.panelOpen).toBe(true)
+      expect(h.closeCalls).toBe(0)
       frame = h.tr.captureCharFrame()
       expect(frame).not.toContain("[Clear 4 stale]")
     } finally {
@@ -622,8 +666,152 @@ describe("TUI attention focus return", () => {
       await h.tr.renderOnce()
 
       expect(h.clearStaleCalls).toEqual([{ sessionID: "s1" }])
+      expect(h.panelOpen).toBe(true)
+      expect(h.closeCalls).toBe(0)
       frame = h.tr.captureCharFrame()
       expect(frame).not.toContain("[Clear 4 stale]")
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("server withdrawal closes an unfocused emptying panel without disrupting normal chat focus", async () => {
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "withdraw-unfocused", title: "Withdrawn item" })],
+      hostPaneFocusLeftMode: "full",
+    })
+    try {
+      expect(h.chatInput.focused).toBe(true)
+      expect(h.panelFocused).toBe(false)
+
+      h.setOpenItems([])
+      h.emitChanged({ sessionID: "s1", reason: "withdrawn", itemID: "withdraw-unfocused" })
+      await Bun.sleep(60)
+      await h.tr.renderOnce()
+
+      expect(h.panelOpen).toBe(false)
+      expect(h.closeCalls).toBe(1)
+      expect(h.dispatched).toEqual([])
+      expect(h.chatInput.focused).toBe(true)
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("manually opening an already-empty queue does not immediately close the panel", async () => {
+    const h = await mountHarness({ initialOpen: [], panelOpen: false })
+    try {
+      expect(h.panelOpen).toBe(false)
+      h.runPanelCommand("attention.open")
+      await Bun.sleep(60)
+      await h.tr.renderOnce()
+
+      expect(h.panelOpen).toBe(true)
+      expect(h.closeCalls).toBe(0)
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("manually reopening after the last item auto-closes keeps the empty panel open", async () => {
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "reopen-empty", title: "Last item" })],
+    })
+    try {
+      await h.clickInPanel()
+      h.runPanelCommand("attention.option.1")
+      await Bun.sleep(60)
+      await h.tr.renderOnce()
+      expect(h.panelOpen).toBe(false)
+      expect(h.closeCalls).toBe(1)
+
+      h.resetCloseCalls()
+      h.runPanelCommand("attention.open")
+      await Bun.sleep(60)
+      await h.tr.renderOnce()
+
+      expect(h.panelOpen).toBe(true)
+      expect(h.closeCalls).toBe(0)
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("autoCloseWhenEmpty false keeps the empty panel open and returns focus to chat", async () => {
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "no-auto-close", title: "Keep panel open" })],
+      options: { autoCloseWhenEmpty: false },
+    })
+    try {
+      await h.clickInPanel()
+      h.runPanelCommand("attention.option.1")
+      await Bun.sleep(60)
+      await h.tr.renderOnce()
+
+      expect(h.panelOpen).toBe(true)
+      expect(h.closeCalls).toBe(0)
+      expect(h.panelFocused).toBe(false)
+      expect(h.chatInput.focused).toBe(true)
+      expect(h.dispatched).toContain("pane.focus.left")
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("restores normal chat focus if closing an unfocused panel drops focus off chat", async () => {
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "drop-focus", title: "Withdrawn item" })],
+      hostPaneFocusLeftMode: "pane-only",
+      blurChatOnClose: true,
+    })
+    try {
+      expect(h.chatInput.focused).toBe(true)
+      expect(h.panelFocused).toBe(false)
+
+      h.setOpenItems([])
+      h.emitChanged({ sessionID: "s1", reason: "withdrawn", itemID: "drop-focus" })
+      await Bun.sleep(60)
+      await h.tr.renderOnce()
+
+      expect(h.panelOpen).toBe(false)
+      expect(h.closeCalls).toBe(1)
+      expect(h.chatInput.focused).toBe(true)
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("manually reopening the panel while an emptying refresh is in flight cancels the stale auto-close", async () => {
+    let gateSnapshot = false
+    let releaseSnapshot: (() => void) | undefined
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "inflight-item", title: "In-flight withdrawal" })],
+      onBeforeSnapshot: async () => {
+        if (!gateSnapshot) return
+        await new Promise<void>((resolve) => {
+          releaseSnapshot = resolve
+        })
+      },
+    })
+    try {
+      gateSnapshot = true
+      h.setOpenItems([])
+      h.emitChanged({ sessionID: "s1", reason: "withdrawn", itemID: "inflight-item" })
+      await Bun.sleep(10)
+
+      // User manually toggles the panel closed and reopens it before the snapshot returns
+      h.runPanelCommand("attention.open")
+      h.runPanelCommand("attention.open")
+      expect(h.panelOpen).toBe(true)
+      h.resetCloseCalls()
+
+      gateSnapshot = false
+      releaseSnapshot?.()
+      await Bun.sleep(60)
+      await h.tr.renderOnce()
+
+      expect(h.panelOpen).toBe(true)
+      expect(h.closeCalls).toBe(0)
     } finally {
       h.dispose()
     }

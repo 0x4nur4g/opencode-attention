@@ -119,6 +119,8 @@ export interface AttentionOptions {
   queueDir?: string
   /** Auto-open the panel when a new blocking/normal item arrives (default: true). */
   autoOpenPanel?: boolean
+  /** Auto-close the panel when the last open item is finished or withdrawn (default: true). */
+  autoCloseWhenEmpty?: boolean
   /** Send system notification when blurred on arrival (default: true). */
   notifyOnArrival?: boolean
   discuss?: {
@@ -142,6 +144,7 @@ export interface AttentionOptions {
 export interface ResolvedOptions {
   queueDir: string
   autoOpenPanel: boolean
+  autoCloseWhenEmpty: boolean
   notifyOnArrival: boolean
   discuss: {
     model?: ModelSpec

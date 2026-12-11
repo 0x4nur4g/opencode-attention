@@ -11,6 +11,7 @@ import {
   type ComposerPillRow,
   type PanelProps,
   type PanelTab,
+  type SessionRef,
   type ServerRef,
 } from "@opencode/plugin/gui"
 import css from "./gui.css?inline"
@@ -50,6 +51,7 @@ interface SessionConnection {
   server: ServerRef
   version: number
   initialized: boolean
+  pendingReturnFocusOnEmpty: boolean
 }
 
 interface ServerFeed {
@@ -439,6 +441,15 @@ export default Plugin.define({
     const seenArrivals = new Set<string>()
     const panelKey = `${ctx.id}:attention`
 
+    function finishEmptySession(
+      session: SessionRef | undefined,
+      composer?: { focus(): void },
+    ): void {
+      const isVisible = session !== undefined && ctx.layout.state(panelKey, session) === "visible"
+      if (isVisible && ctx.options.autoCloseWhenEmpty !== false) ctx.layout.hide(panelKey, session)
+      if (isVisible || composer !== undefined) (composer ?? ctx.screen.current()?.composer)?.focus()
+    }
+
     // ponytail: Server snapshots persist queue data; this store holds only window-local presentation state.
     function emptyState(serverID: string, sessionID: string): GuiSessionState {
       return {
@@ -466,6 +477,7 @@ export default Plugin.define({
           server,
           version: 0,
           initialized: false,
+          pendingReturnFocusOnEmpty: false,
         }
         connections.set(key, connection)
         setSessionStates(key, emptyState(server.id, sessionID))
@@ -519,8 +531,13 @@ export default Plugin.define({
 
     async function refresh(
       connection: SessionConnection,
-      opts: { returnFocusOnEmpty?: boolean } = {},
-    ): Promise<void> {
+      opts: {
+        returnFocusOnEmpty?: boolean
+        session?: SessionRef
+        composer?: { focus(): void }
+      } = {},
+    ): Promise<boolean> {
+      if (opts.returnFocusOnEmpty) connection.pendingReturnFocusOnEmpty = true
       const version = ++connection.version
       setSessionStates(connection.key, "loading", true)
       try {
@@ -529,7 +546,9 @@ export default Plugin.define({
           { sessionID: connection.sessionID },
           loc ? { location: loc } : undefined,
         )
-        if (version !== connection.version) return
+        if (version !== connection.version) return false
+        const returnFocusOnEmpty = connection.pendingReturnFocusOnEmpty
+        connection.pendingReturnFocusOnEmpty = false
         const snapshot = parseSnapshot(raw)
         if (snapshot === undefined) throw new Error("The server returned an invalid Attention snapshot.")
         const prevOpen = sessionStates[connection.key]?.snapshot?.open ?? []
@@ -541,23 +560,33 @@ export default Plugin.define({
         } else if (!snapshot.open.some((item) => item.id === currentFocus)) {
           setSessionStates(connection.key, "focusID", snapshot.open[0]?.id ?? "")
         }
+        let handledEmpty = false
+        const activeSession = ctx.sessions.current()
+        const isCurrentSession =
+          activeSession === undefined ? opts.session !== undefined : activeSession.key === connection.key
+        const targetSession = activeSession?.key === connection.key ? activeSession : opts.session
         if (
-          opts.returnFocusOnEmpty &&
+          returnFocusOnEmpty &&
           prevOpen.length > 0 &&
           snapshot.open.length === 0 &&
-          ctx.sessions.current()?.key === connection.key
+          isCurrentSession &&
+          targetSession !== undefined
         ) {
-          ctx.screen.current()?.composer.focus()
+          finishEmptySession(targetSession, opts.composer)
+          handledEmpty = true
         }
         for (const other of snapshot.otherSessions) {
           if (other.openCount > 0 && other.sessionID !== snapshot.sessionID) {
             ensureConnection(connection.server, other.sessionID)
           }
         }
+        return handledEmpty
       } catch (error) {
         if (version === connection.version) {
+          connection.pendingReturnFocusOnEmpty = false
           setSessionStates(connection.key, "error", errorMessage(error))
         }
+        return false
       } finally {
         if (version === connection.version) setSessionStates(connection.key, "loading", false)
       }
@@ -643,7 +672,7 @@ export default Plugin.define({
         ctx.toast.show({ title: ctx.t("sessionNotAvailable") })
         return
       }
-      ensureConnection(session.server, session.id)
+      ensureConnection(session.server, session.id).pendingReturnFocusOnEmpty = false
       ctx.layout.toggle(panelKey, session)
     }
 
@@ -724,6 +753,7 @@ export default Plugin.define({
         if (!text) return
         const session = input.panel.session
         const sessionStateKey = session.key
+        const hadOpen = (sessionStates[session.key]?.snapshot?.open.length ?? 0) > 0
         setSessionStates(sessionStateKey, "busy", true)
         try {
           const result = await session.server.client.rpc(AttentionRpc).answer(
@@ -750,9 +780,18 @@ export default Plugin.define({
           })
           setSessionStates(sessionStateKey, "answerDraft", "")
           const connection = ensureConnection(session.server, session.id)
-          await refresh(connection, { returnFocusOnEmpty: true })
-          if ((sessionStates[sessionStateKey]?.snapshot?.open.length ?? 0) === 0) {
-            input.panel.screen.composer.focus()
+          const handledEmpty = await refresh(connection, {
+            returnFocusOnEmpty: true,
+            session,
+            composer: input.panel.screen.composer,
+          })
+          if (
+            !handledEmpty &&
+            hadOpen &&
+            (sessionStates[session.key]?.snapshot?.open.length ?? 0) === 0 &&
+            (ctx.sessions.current() === undefined || ctx.sessions.current()?.key === session.key)
+          ) {
+            finishEmptySession(session, input.panel.screen.composer)
           }
         } catch (error) {
           ctx.toast.show({
@@ -793,6 +832,7 @@ export default Plugin.define({
 
       async function dismissItem(itemID: string): Promise<void> {
         const session = input.panel.session
+        const hadOpen = (sessionStates[session.key]?.snapshot?.open.length ?? 0) > 0
         try {
           const result = await session.server.client.rpc(AttentionRpc).dismiss(
             {
@@ -807,9 +847,18 @@ export default Plugin.define({
           }
           ctx.toast.show({ title: ctx.t("dismissed"), variant: "success" })
           const connection = ensureConnection(session.server, session.id)
-          await refresh(connection, { returnFocusOnEmpty: true })
-          if ((sessionStates[session.key]?.snapshot?.open.length ?? 0) === 0) {
-            input.panel.screen.composer.focus()
+          const handledEmpty = await refresh(connection, {
+            returnFocusOnEmpty: true,
+            session,
+            composer: input.panel.screen.composer,
+          })
+          if (
+            !handledEmpty &&
+            hadOpen &&
+            (sessionStates[session.key]?.snapshot?.open.length ?? 0) === 0 &&
+            (ctx.sessions.current() === undefined || ctx.sessions.current()?.key === session.key)
+          ) {
+            finishEmptySession(session, input.panel.screen.composer)
           }
         } catch (error) {
           ctx.toast.show({ title: ctx.t("unknownError"), description: errorMessage(error), variant: "error" })
@@ -902,6 +951,7 @@ export default Plugin.define({
 
       async function batchAcknowledge(): Promise<void> {
         const session = input.panel.session
+        const hadOpen = (sessionStates[session.key]?.snapshot?.open.length ?? 0) > 0
         try {
           const result = await session.server.client.rpc(AttentionRpc).batchAck(
             { sessionID: session.id },
@@ -917,9 +967,18 @@ export default Plugin.define({
               : { variant: "success" }),
           })
           const connection = ensureConnection(session.server, session.id)
-          await refresh(connection, { returnFocusOnEmpty: true })
-          if ((sessionStates[session.key]?.snapshot?.open.length ?? 0) === 0) {
-            input.panel.screen.composer.focus()
+          const handledEmpty = await refresh(connection, {
+            returnFocusOnEmpty: true,
+            session,
+            composer: input.panel.screen.composer,
+          })
+          if (
+            !handledEmpty &&
+            hadOpen &&
+            (sessionStates[session.key]?.snapshot?.open.length ?? 0) === 0 &&
+            (ctx.sessions.current() === undefined || ctx.sessions.current()?.key === session.key)
+          ) {
+            finishEmptySession(session, input.panel.screen.composer)
           }
         } catch (error) {
           ctx.toast.show({ title: ctx.t("unknownError"), description: errorMessage(error), variant: "error" })

@@ -61,6 +61,7 @@ export function resolveOptions(raw: Record<string, unknown> | undefined): Resolv
   return {
     queueDir: resolveQueueDir(opts.queueDir),
     autoOpenPanel: opts.autoOpenPanel !== false,
+    autoCloseWhenEmpty: opts.autoCloseWhenEmpty !== false,
     notifyOnArrival: opts.notifyOnArrival !== false,
     discuss: {
       model: parseModelSpec(opts.discuss?.model),
@@ -364,8 +365,9 @@ export async function setupAttention(ctx: ServerContext) {
         ...(item.autoCaptured ? { autoCaptured: true } : {}),
       })
 
-      updateChatList(input.rootID, (list) => [
-        ...list,
+      // ponytail: Skip "changed(chat)" so a fast chat snapshot can't clear prevOpen before "changed(answered)" arrives.
+      store.setChat(input.rootID, [
+        ...store.getChat(input.rootID),
         {
           id: messageId(now),
           kind: "sent",

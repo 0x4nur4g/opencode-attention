@@ -849,6 +849,8 @@ describe("opencode-attention server plugin", () => {
   test("resolveOptions defaults discuss.maxTurns to 6, and stripHeavyVariant / resolveFastModel handle variants", async () => {
     const defaults = resolveOptions(undefined)
     expect(defaults.discuss.maxTurns).toBe(6)
+    expect(defaults.autoCloseWhenEmpty).toBe(true)
+    expect(resolveOptions({ autoCloseWhenEmpty: false }).autoCloseWhenEmpty).toBe(false)
 
     // stripHeavyVariant strips #max / #xhigh / #high and preserves #low / #medium / #minimal / #none
     for (const heavy of ["max", "xhigh", "high", "HIGH"]) {

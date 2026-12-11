@@ -305,7 +305,8 @@ export default Plugin.define({
 
     // ponytail: Server holds durable queue & chat; this store holds only TUI view state.
     const requestVersions = new Map<string, number>()
-    const inFlightSnapshots = new Map<string, Promise<void>>()
+    const inFlightSnapshots = new Map<string, Promise<boolean>>()
+    const pendingEmptyActions = new Map<string, { closeOnEmpty: boolean; returnFocusOnEmpty: boolean }>()
     const locationsBySession = new Map<string, { directory: string; workspaceID?: string }>()
     const inputRefs = new Map<string, InputRenderable>()
     const pendingInputFocus = new Set<string>()
@@ -464,12 +465,32 @@ export default Plugin.define({
       restoreTimers.add(timer)
     }
 
+    const handleQueueEmptied = (
+      sessionID: string,
+      opts: { closePanel: boolean; returnFocus: boolean },
+    ): void => {
+      const activePanel = context.ui.panel.current()
+      const panelOpenForSession = activePanel?.name === PANEL_NAME && activePanel.sessionID === sessionID
+      const shouldClose = opts.closePanel && context.options.autoCloseWhenEmpty !== false && panelOpenForSession
+      if (shouldClose) {
+        rememberChatFocus(sessionID)
+        setState("keyboardArmed", sessionID, false)
+        blurChatInput(sessionID)
+        const panel = panelInputs.get(sessionID)
+        if (panel?.presentation === "fullscreen") panel.toggleFullscreen()
+        if (panel) panel.close()
+        else context.ui.panel.close()
+      }
+      if (opts.returnFocus || shouldClose) returnFocusToChat(sessionID)
+    }
+
     /**
      * Opens the Attention panel WITHOUT taking keyboard focus away from the main prompt.
      * Focus enters the panel only when the user explicitly clicks inside it.
      */
     const openPanelWithoutStealingFocus = (sessionID: string): void => {
       if (context.ui.panel.current()?.name === PANEL_NAME) return
+      pendingEmptyActions.delete(sessionID)
       rememberChatFocus(sessionID)
       const prev = context.renderer.currentFocusedRenderable
       setState("keyboardArmed", sessionID, false)
@@ -621,20 +642,27 @@ export default Plugin.define({
 
     const refreshSnapshot = async (
       sessionID: string,
-      opts: { returnFocusOnEmpty?: boolean } = {},
-    ): Promise<void> => {
+      opts: { returnFocusOnEmpty?: boolean; closeOnEmpty?: boolean } = {},
+    ): Promise<boolean> => {
       const version = (requestVersions.get(sessionID) ?? 0) + 1
       requestVersions.set(sessionID, version)
+      const pending = pendingEmptyActions.get(sessionID)
+      pendingEmptyActions.set(sessionID, {
+        closeOnEmpty: (pending?.closeOnEmpty ?? false) || opts.closeOnEmpty === true,
+        returnFocusOnEmpty: (pending?.returnFocusOnEmpty ?? false) || opts.returnFocusOnEmpty === true,
+      })
       try {
         if (!context.data.session.get(sessionID)?.location && !locationsBySession.has(sessionID)) {
           await context.data.session.sync(sessionID).catch(() => undefined)
         }
         const raw: unknown = await rpc.snapshot({ sessionID }, rpcOpts(sessionID))
         const snapshot = readSnapshot(raw, sessionID)
-        if (disposed || version !== requestVersions.get(sessionID)) return
+        if (disposed || version !== requestVersions.get(sessionID)) return false
+        const actions = pendingEmptyActions.get(sessionID)
+        pendingEmptyActions.delete(sessionID)
         if (!snapshot) {
           if (!state.snapshots[sessionID]) showToast("Could not read the session snapshot.", "error")
-          return
+          return false
         }
         const prevOpen = state.snapshots[sessionID]?.open ?? []
         const prevChatLen = state.snapshots[sessionID]?.chat.length ?? 0
@@ -651,11 +679,22 @@ export default Plugin.define({
         } else if (snapshot.chat.length > prevChatLen && state.viewMode[sessionID] !== "inbox") {
           scrollPanelBottom(sessionID)
         }
-        if (opts.returnFocusOnEmpty && prevOpen.length > 0 && snapshot.open.length === 0) {
-          returnFocusToChat(sessionID)
+        let handledEmpty = false
+        if (
+          prevOpen.length > 0 &&
+          snapshot.open.length === 0 &&
+          (actions?.closeOnEmpty || actions?.returnFocusOnEmpty)
+        ) {
+          handleQueueEmptied(sessionID, {
+            closePanel: actions.closeOnEmpty === true,
+            returnFocus: actions.returnFocusOnEmpty === true,
+          })
+          handledEmpty = true
         }
         syncTicker()
+        return handledEmpty
       } catch (error) {
+        if (version === requestVersions.get(sessionID)) pendingEmptyActions.delete(sessionID)
         if (!disposed && !state.snapshots[sessionID]) {
           const msg = errorMessage(error)
           if (msg.includes("rpc.unavailable") || msg.includes("RPC is unavailable")) {
@@ -666,6 +705,7 @@ export default Plugin.define({
             showToast(`Could not load this session: ${msg}`, "error")
           }
         }
+        return false
       }
     }
 
@@ -704,6 +744,7 @@ export default Plugin.define({
       const panel = context.ui.panel.current()
       const sid = routedSessionID()
       if (toggle && panel?.name === PANEL_NAME) {
+        pendingEmptyActions.delete(panel.sessionID)
         setState("keyboardArmed", panel.sessionID, false)
         context.ui.panel.close()
         return
@@ -755,8 +796,10 @@ export default Plugin.define({
       sessionID: string,
       action: string,
       request: () => Promise<unknown>,
+      refreshOpts?: { returnFocusOnEmpty?: boolean; closeOnEmpty?: boolean },
     ): Promise<Record<string, unknown> | undefined> => {
       try {
+        const hadOpen = (state.snapshots[sessionID]?.open.length ?? 0) > 0
         const raw = await request()
         if (!isRecord(raw) || raw.ok !== true) {
           const reason = isRecord(raw) && typeof raw.error === "string" ? raw.error : `${action} failed.`
@@ -764,7 +807,18 @@ export default Plugin.define({
           await refreshSnapshot(sessionID)
           return undefined
         }
-        await refreshSnapshot(sessionID)
+        const handledEmpty = await refreshSnapshot(sessionID, refreshOpts)
+        if (
+          !handledEmpty &&
+          hadOpen &&
+          (refreshOpts?.closeOnEmpty || refreshOpts?.returnFocusOnEmpty) &&
+          (state.snapshots[sessionID]?.open.length ?? 0) === 0
+        ) {
+          handleQueueEmptied(sessionID, {
+            closePanel: refreshOpts.closeOnEmpty === true,
+            returnFocus: refreshOpts.returnFocusOnEmpty === true,
+          })
+        }
         return raw
       } catch (error) {
         showToast(`${action} failed: ${errorMessage(error)}`, "error")
@@ -793,13 +847,13 @@ export default Plugin.define({
           setDialogOpen(false)
         }
       }
-      const result = await requestOk(sessionID, "Answer", () =>
-        rpc.answer({ sessionID, itemID: item.id, answer, typed }, rpcOpts(sessionID)),
+      const result = await requestOk(
+        sessionID,
+        "Answer",
+        () => rpc.answer({ sessionID, itemID: item.id, answer, typed }, rpcOpts(sessionID)),
+        { closeOnEmpty: true, returnFocusOnEmpty: true },
       )
       if (result?.silent === true) showToast("Acknowledged silently.", "success")
-      if (result && (state.snapshots[sessionID]?.open.length ?? 0) === 0) {
-        returnFocusToChat(sessionID)
-      }
     }
 
     const answerOption = (sessionID: string, optionIndex: number): void => {
@@ -843,12 +897,12 @@ export default Plugin.define({
     }
 
     const dismissItem = async (sessionID: string, itemID: string): Promise<void> => {
-      const result = await requestOk(sessionID, "Dismiss", () =>
-        rpc.dismiss({ sessionID, itemID, reason: "Dismissed by user" }, rpcOpts(sessionID)),
+      await requestOk(
+        sessionID,
+        "Dismiss",
+        () => rpc.dismiss({ sessionID, itemID, reason: "Dismissed by user" }, rpcOpts(sessionID)),
+        { closeOnEmpty: true, returnFocusOnEmpty: true },
       )
-      if (result && (state.snapshots[sessionID]?.open.length ?? 0) === 0) {
-        returnFocusToChat(sessionID)
-      }
     }
 
     const sendChat = async (
@@ -916,6 +970,7 @@ export default Plugin.define({
 
     const batchAck = async (sessionID: string): Promise<void> => {
       try {
+        const hadOpen = (state.snapshots[sessionID]?.open.length ?? 0) > 0
         const raw: unknown = await rpc.batchAck({ sessionID }, rpcOpts(sessionID))
         if (!isRecord(raw) || !finiteNumber(raw.acked)) {
           showToast("Batch acknowledgment returned an invalid response.", "error")
@@ -928,9 +983,9 @@ export default Plugin.define({
             errors.length > 0 ? "warning" : "success",
           )
         }
-        await refreshSnapshot(sessionID, { returnFocusOnEmpty: true })
-        if ((state.snapshots[sessionID]?.open.length ?? 0) === 0) {
-          returnFocusToChat(sessionID)
+        const handledEmpty = await refreshSnapshot(sessionID, { closeOnEmpty: true, returnFocusOnEmpty: true })
+        if (!handledEmpty && hadOpen && (state.snapshots[sessionID]?.open.length ?? 0) === 0) {
+          handleQueueEmptied(sessionID, { closePanel: true, returnFocus: true })
         }
       } catch (error) {
         showToast(`Batch acknowledgment failed: ${errorMessage(error)}`, "error")
@@ -2342,15 +2397,21 @@ export default Plugin.define({
       const routeSessionID = routedSessionID()
       const panel = context.ui.panel.current()
       const visibleSessionID = panel?.name === PANEL_NAME ? panel.sessionID : routeSessionID
-      const wasInPanel =
+      const isTargetEmptying =
         (change.reason === "answered" || change.reason === "withdrawn") &&
-        change.sessionID === visibleSessionID &&
+        change.sessionID === visibleSessionID
+      const panelShowingTarget = panel?.name === PANEL_NAME && panel.sessionID === visibleSessionID
+      const wasInPanel =
+        isTargetEmptying &&
         (panelInputs.get(change.sessionID)?.focused === true ||
           state.panelFocused[change.sessionID] === true ||
           state.keyboardArmed[change.sessionID] === true ||
           state.inputFocused[change.sessionID] === true)
       if (visibleSessionID) {
-        void refreshSnapshot(visibleSessionID, { returnFocusOnEmpty: wasInPanel })
+        void refreshSnapshot(visibleSessionID, {
+          closeOnEmpty: isTargetEmptying && panelShowingTarget,
+          returnFocusOnEmpty: wasInPanel,
+        })
       }
       if (change.sessionID !== visibleSessionID && state.snapshots[change.sessionID]) {
         void refreshSnapshot(change.sessionID)
@@ -2416,6 +2477,7 @@ export default Plugin.define({
       if (ticker !== undefined) clearInterval(ticker)
       ticker = undefined
       inFlightSnapshots.clear()
+      pendingEmptyActions.clear()
       inputRefs.clear()
       pendingInputFocus.clear()
       scrollRefs.clear()
