@@ -1,6 +1,6 @@
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { dirname, join } from "node:path"
+import { basename, dirname, join } from "node:path"
 import type { ChatMessage, OtherSessionSummary, QueueItem } from "./types.js"
 import { ANSWER_LOG, answerLogLine, byPriority, redactSecrets } from "./queue.js"
 import type { AnswerRecord } from "./queue.js"
@@ -9,6 +9,16 @@ import { CHAT_KEEP_MESSAGES, CHAT_KEEP_MS } from "./chat.js"
 interface StoredChatFile {
   at: number
   messages: ChatMessage[]
+}
+
+// ponytail: inode+mtimeNs+ctimeNs+size signature; rename-based writes change inode/ctime so stat-only checks catch same-length rewrites.
+function fileSig(filePath: string): string | undefined {
+  try {
+    const s = statSync(filePath, { bigint: true })
+    return `${s.ino}:${s.mtimeNs}:${s.ctimeNs}:${s.size}`
+  } catch {
+    return undefined
+  }
 }
 
 export function resolveQueueDir(configured?: string): string {
@@ -29,6 +39,9 @@ export class AttentionStore {
   private readonly itemsByRoot = new Map<string, Map<string, QueueItem>>()
   private readonly chatByRoot = new Map<string, StoredChatFile>()
   private readonly titlesByRoot = new Map<string, string>()
+  private titlesSig: string | undefined
+  private readonly chatSigByRoot = new Map<string, string>()
+  private readonly itemSigsByRoot = new Map<string, Map<string, { sig: string; itemID: string }>>()
 
   constructor(rootDir: string) {
     this.rootDir = rootDir
@@ -52,91 +65,180 @@ export class AttentionStore {
     return join(this.rootDir, "_titles.json")
   }
 
-  private loadAllFromDisk(): void {
+  private parseItemFile(full: string, entry: string): QueueItem | undefined {
     try {
-      const raw: unknown = JSON.parse(readFileSync(this.titlesPath(), "utf8"))
-      if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
-        for (const [rootID, title] of Object.entries(raw)) {
-          if (typeof title === "string" && title.trim()) this.titlesByRoot.set(rootID, title.trim())
+      const raw = JSON.parse(readFileSync(full, "utf8")) as Partial<QueueItem>
+      if (typeof raw?.id === "string" && typeof raw?.title === "string" && typeof raw?.status === "string") {
+        return {
+          id: raw.id,
+          sessionID: typeof raw.sessionID === "string" ? raw.sessionID : entry,
+          rootSessionID: typeof raw.rootSessionID === "string" ? raw.rootSessionID : entry,
+          ...(typeof raw.originAgent === "string" ? { originAgent: raw.originAgent } : {}),
+          kind: raw.kind ?? "decision",
+          urgency: raw.urgency ?? "normal",
+          title: raw.title,
+          plainSummary: typeof raw.plainSummary === "string" ? raw.plainSummary : "",
+          details: typeof raw.details === "string" ? raw.details : "",
+          ...(typeof raw.impact === "string" ? { impact: raw.impact } : {}),
+          ...(typeof raw.reversible === "boolean" ? { reversible: raw.reversible } : {}),
+          options: Array.isArray(raw.options) ? raw.options.filter((x): x is string => typeof x === "string") : [],
+          ...(typeof raw.recommended === "number" ? { recommended: raw.recommended } : {}),
+          allowCustom: typeof raw.allowCustom === "boolean" ? raw.allowCustom : true,
+          ...(typeof raw.defaultAction === "string" ? { defaultAction: raw.defaultAction } : {}),
+          ...(raw.autoCaptured === true ? { autoCaptured: true } : {}),
+          status: raw.status,
+          createdAt: typeof raw.createdAt === "number" ? raw.createdAt : 0,
+          updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : 0,
+          ...(typeof raw.snoozedAt === "number" ? { snoozedAt: raw.snoozedAt } : {}),
+          ...(typeof raw.answer === "string" ? { answer: raw.answer } : {}),
+          ...(typeof raw.answeredAt === "string" ? { answeredAt: raw.answeredAt } : {}),
+          ...(raw.closedFromChat === true ? { closedFromChat: true } : {}),
+          ...(raw.silentAck === true ? { silentAck: true } : {}),
+          ...(typeof raw.withdrawnReason === "string" ? { withdrawnReason: raw.withdrawnReason } : {}),
+          ...(typeof raw.withdrawnAt === "string" ? { withdrawnAt: raw.withdrawnAt } : {}),
         }
       }
     } catch {
-      // ignore missing or corrupt title file
+      // ignore unreadable item file
     }
+    return undefined
+  }
 
+  private syncTitlesFromDisk(): void {
+    const path = this.titlesPath()
+    const sig = fileSig(path)
+    if (sig === undefined) {
+      this.titlesByRoot.clear()
+      this.titlesSig = undefined
+      return
+    }
+    if (sig === this.titlesSig) return
+    try {
+      const raw: unknown = JSON.parse(readFileSync(path, "utf8"))
+      if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return
+      const next = new Map<string, string>()
+      for (const [rootID, title] of Object.entries(raw)) {
+        if (typeof title === "string" && title.trim()) next.set(rootID, title.trim())
+      }
+      this.titlesByRoot.clear()
+      for (const [k, v] of next) this.titlesByRoot.set(k, v)
+      this.titlesSig = sig
+    } catch {
+      // ponytail: corrupt/partial write keeps cached titles and retries next sync (sig left unchanged).
+    }
+  }
+
+  private syncChatFromDisk(rootSessionID: string): void {
+    const path = this.chatPath(rootSessionID)
+    const sig = fileSig(path)
+    if (sig === undefined) {
+      this.chatByRoot.delete(rootSessionID)
+      this.chatSigByRoot.delete(rootSessionID)
+      return
+    }
+    if (sig === this.chatSigByRoot.get(rootSessionID)) return
+    const parsed = this.readChatFile(path)
+    if (!parsed) return // keep previous cache; sig unchanged so next sync retries
+    if (Date.now() - parsed.at > CHAT_KEEP_MS) {
+      try {
+        rmSync(path, { force: true })
+      } catch {
+        // ignore prune error
+      }
+      this.chatByRoot.delete(rootSessionID)
+      this.chatSigByRoot.delete(rootSessionID)
+      return
+    }
+    this.chatByRoot.set(rootSessionID, parsed)
+    this.chatSigByRoot.set(rootSessionID, sig)
+  }
+
+  private syncItemsFromDisk(rootSessionID: string): void {
+    const dir = this.sessionDir(rootSessionID)
+    let files: string[]
+    try {
+      files = readdirSync(dir)
+    } catch {
+      this.itemsByRoot.delete(rootSessionID)
+      this.itemSigsByRoot.delete(rootSessionID)
+      return
+    }
+    let map = this.itemsByRoot.get(rootSessionID)
+    if (!map) {
+      map = new Map()
+      this.itemsByRoot.set(rootSessionID, map)
+    }
+    let sigs = this.itemSigsByRoot.get(rootSessionID)
+    if (!sigs) {
+      sigs = new Map()
+      this.itemSigsByRoot.set(rootSessionID, sigs)
+    }
+    const seen = new Set<string>()
+    for (const file of files) {
+      if (!file.endsWith(".json") || file === "_chat.json" || file.startsWith(".")) continue
+      const full = join(dir, file)
+      const sig = fileSig(full)
+      if (sig === undefined) continue
+      seen.add(file)
+      if (sig === sigs.get(file)?.sig) continue
+      const item = this.parseItemFile(full, rootSessionID)
+      if (!item) continue // keep previous cache; sig unchanged so next sync retries
+      const prev = sigs.get(file)
+      if (prev && prev.itemID !== item.id) map.delete(prev.itemID)
+      map.set(item.id, item)
+      sigs.set(file, { sig, itemID: item.id })
+    }
+    for (const file of [...sigs.keys()]) {
+      if (!seen.has(file)) {
+        const entry = sigs.get(file)
+        sigs.delete(file)
+        if (entry) map.delete(entry.itemID)
+      }
+    }
+    if (map.size === 0) this.itemsByRoot.delete(rootSessionID)
+    if (sigs.size === 0) this.itemSigsByRoot.delete(rootSessionID)
+  }
+
+  syncSessionFromDisk(rootSessionID: string): void {
+    this.syncTitlesFromDisk()
+    this.syncChatFromDisk(rootSessionID)
+    this.syncItemsFromDisk(rootSessionID)
+  }
+
+  private syncAllSessionsFromDisk(): void {
+    this.syncTitlesFromDisk()
     let entries: string[]
     try {
       entries = readdirSync(this.rootDir)
     } catch {
       return
     }
-    const now = Date.now()
+    const roots = new Set<string>()
     for (const entry of entries) {
       if (entry === ANSWER_LOG || entry === "_titles.json" || entry.startsWith(".")) continue
-      const dir = join(this.rootDir, entry)
-      let files: string[]
-      try {
-        files = readdirSync(dir)
-      } catch {
-        continue
+      roots.add(entry)
+      this.syncItemsFromDisk(entry)
+    }
+    for (const rootID of [...this.itemsByRoot.keys(), ...this.itemSigsByRoot.keys()]) {
+      if (!roots.has(rootID)) {
+        this.itemsByRoot.delete(rootID)
+        this.itemSigsByRoot.delete(rootID)
       }
-      const map = new Map<string, QueueItem>()
-      for (const file of files) {
-        if (!file.endsWith(".json")) continue
-        const full = join(dir, file)
-        if (file === "_chat.json") {
-          const parsed = this.readChatFile(full)
-          if (parsed) {
-            if (now - parsed.at > CHAT_KEEP_MS) {
-              try {
-                rmSync(full, { force: true })
-              } catch {
-                // ignore prune error
-              }
-            } else {
-              this.chatByRoot.set(entry, parsed)
-            }
-          }
-          continue
-        }
-        try {
-          const raw = JSON.parse(readFileSync(full, "utf8")) as Partial<QueueItem>
-          if (typeof raw?.id === "string" && typeof raw?.title === "string" && typeof raw?.status === "string") {
-            const item: QueueItem = {
-              id: raw.id,
-              sessionID: typeof raw.sessionID === "string" ? raw.sessionID : entry,
-              rootSessionID: typeof raw.rootSessionID === "string" ? raw.rootSessionID : entry,
-              ...(typeof raw.originAgent === "string" ? { originAgent: raw.originAgent } : {}),
-              kind: raw.kind ?? "decision",
-              urgency: raw.urgency ?? "normal",
-              title: raw.title,
-              plainSummary: typeof raw.plainSummary === "string" ? raw.plainSummary : "",
-              details: typeof raw.details === "string" ? raw.details : "",
-              ...(typeof raw.impact === "string" ? { impact: raw.impact } : {}),
-              ...(typeof raw.reversible === "boolean" ? { reversible: raw.reversible } : {}),
-              options: Array.isArray(raw.options) ? raw.options.filter((x): x is string => typeof x === "string") : [],
-              ...(typeof raw.recommended === "number" ? { recommended: raw.recommended } : {}),
-              allowCustom: typeof raw.allowCustom === "boolean" ? raw.allowCustom : true,
-              ...(typeof raw.defaultAction === "string" ? { defaultAction: raw.defaultAction } : {}),
-              ...(raw.autoCaptured === true ? { autoCaptured: true } : {}),
-              status: raw.status,
-              createdAt: typeof raw.createdAt === "number" ? raw.createdAt : 0,
-              updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : 0,
-              ...(typeof raw.snoozedAt === "number" ? { snoozedAt: raw.snoozedAt } : {}),
-              ...(typeof raw.answer === "string" ? { answer: raw.answer } : {}),
-              ...(typeof raw.answeredAt === "string" ? { answeredAt: raw.answeredAt } : {}),
-              ...(raw.closedFromChat === true ? { closedFromChat: true } : {}),
-              ...(raw.silentAck === true ? { silentAck: true } : {}),
-              ...(typeof raw.withdrawnReason === "string" ? { withdrawnReason: raw.withdrawnReason } : {}),
-              ...(typeof raw.withdrawnAt === "string" ? { withdrawnAt: raw.withdrawnAt } : {}),
-            }
-            map.set(item.id, item)
-          }
-        } catch {
-          // ignore unreadable item file
-        }
-      }
-      if (map.size > 0) this.itemsByRoot.set(entry, map)
+    }
+  }
+
+  private loadAllFromDisk(): void {
+    this.syncTitlesFromDisk()
+    let entries: string[]
+    try {
+      entries = readdirSync(this.rootDir)
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (entry === ANSWER_LOG || entry === "_titles.json" || entry.startsWith(".")) continue
+      this.syncChatFromDisk(entry)
+      this.syncItemsFromDisk(entry)
     }
   }
 
@@ -154,34 +256,50 @@ export class AttentionStore {
   }
 
   private writeJson(path: string, data: unknown): void {
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-    writeFileSync(path, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 })
+    const dir = dirname(path)
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    // ponytail: atomic rename from same-dir dotfile — no half-written JSON across locations, guarantees 0o600, new inode/ctime each write.
+    const tmp = join(dir, `.${basename(path)}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`)
+    try {
+      writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 })
+      chmodSync(tmp, 0o600)
+      renameSync(tmp, path)
+    } catch (err) {
+      try {
+        rmSync(tmp, { force: true })
+      } catch {
+        // ignore cleanup error
+      }
+      throw err
+    }
   }
 
   setSessionTitle(rootSessionID: string, title: string): void {
+    this.syncTitlesFromDisk()
     const trimmed = title.trim()
     if (!trimmed || this.titlesByRoot.get(rootSessionID) === trimmed) return
     this.titlesByRoot.set(rootSessionID, trimmed)
     const path = this.titlesPath()
     this.writeJson(path, Object.fromEntries(this.titlesByRoot))
-    try {
-      chmodSync(path, 0o600)
-    } catch {
-      // best-effort permission tightening
-    }
+    const sig = fileSig(path)
+    if (sig !== undefined) this.titlesSig = sig
+    // ponytail: writeJson already guarantees 0o600 via rename; keep no extra chmod needed.
   }
 
   getItem(rootSessionID: string, itemID: string): QueueItem | undefined {
+    this.syncItemsFromDisk(rootSessionID)
     return this.itemsByRoot.get(rootSessionID)?.get(itemID)
   }
 
   listOpen(rootSessionID: string): QueueItem[] {
+    this.syncItemsFromDisk(rootSessionID)
     const map = this.itemsByRoot.get(rootSessionID)
     if (!map) return []
     return [...map.values()].filter((i) => i.status === "open").sort(byPriority)
   }
 
   listClosed(rootSessionID: string): QueueItem[] {
+    this.syncItemsFromDisk(rootSessionID)
     const map = this.itemsByRoot.get(rootSessionID)
     if (!map) return []
     return [...map.values()]
@@ -190,6 +308,7 @@ export class AttentionStore {
   }
 
   listAll(rootSessionID: string): QueueItem[] {
+    this.syncItemsFromDisk(rootSessionID)
     const map = this.itemsByRoot.get(rootSessionID)
     if (!map) return []
     return [...map.values()].sort(byPriority)
@@ -203,10 +322,21 @@ export class AttentionStore {
       this.itemsByRoot.set(safeItem.rootSessionID, map)
     }
     map.set(safeItem.id, safeItem)
-    this.writeJson(this.itemPath(safeItem.rootSessionID, safeItem.id), safeItem)
+    const path = this.itemPath(safeItem.rootSessionID, safeItem.id)
+    this.writeJson(path, safeItem)
+    const sig = fileSig(path)
+    if (sig !== undefined) {
+      let sigs = this.itemSigsByRoot.get(safeItem.rootSessionID)
+      if (!sigs) {
+        sigs = new Map()
+        this.itemSigsByRoot.set(safeItem.rootSessionID, sigs)
+      }
+      sigs.set(`${safeItem.id}.json`, { sig, itemID: safeItem.id })
+    }
   }
 
   otherSessionsWithOpen(excludeRootSessionID: string): OtherSessionSummary[] {
+    this.syncAllSessionsFromDisk()
     const out: OtherSessionSummary[] = []
     for (const [rootID, map] of this.itemsByRoot) {
       if (rootID === excludeRootSessionID) continue
@@ -240,6 +370,7 @@ export class AttentionStore {
   }
 
   getChat(rootSessionID: string): ChatMessage[] {
+    this.syncChatFromDisk(rootSessionID)
     return this.chatByRoot.get(rootSessionID)?.messages ?? []
   }
 
@@ -248,23 +379,27 @@ export class AttentionStore {
     const trimmed = sanitized.slice(-CHAT_KEEP_MESSAGES)
     const entry: StoredChatFile = { at: now, messages: trimmed }
     this.chatByRoot.set(rootSessionID, entry)
-    this.writeJson(this.chatPath(rootSessionID), entry)
+    const path = this.chatPath(rootSessionID)
+    this.writeJson(path, entry)
+    const sig = fileSig(path)
+    if (sig !== undefined) this.chatSigByRoot.set(rootSessionID, sig)
   }
 
   /** Marks any in-flight chat messages from before a reload so they can be retried cleanly. */
-  recoverChatOnReload(rootSessionID: string): string[] {
+  recoverChatOnReload(rootSessionID: string, skipIDs?: ReadonlySet<string>): string[] {
     const messages = this.getChat(rootSessionID)
     if (messages.length === 0) return []
     const toResume: string[] = []
     let changed = false
     const next = messages.map((m): ChatMessage => {
+      if (skipIDs?.has(m.id)) return m
       if (m.kind !== "you" || (m.status !== "queued" && m.status !== "thinking")) return m
       changed = true
       if (m.resent) {
         return { ...m, status: "failed", reason: "Server reloaded while waiting. Press Retry." }
       }
       toResume.push(m.id)
-      return { ...m, status: "queued", resent: true }
+      return { ...m, status: "queued", resent: true, since: Date.now() }
     })
     if (changed) this.setChat(rootSessionID, next)
     return toResume

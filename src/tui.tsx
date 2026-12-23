@@ -8,7 +8,7 @@ import { For, Show, createEffect, createSignal, onCleanup, untrack, type Accesso
 import { createStore } from "solid-js/store"
 import { STARTER_PROMPTS, threadFor } from "./chat.js"
 import { isRiskyOption, successor } from "./queue.js"
-import { AttentionRpc } from "./rpc.js"
+import { AttentionRpc, subscribeChanged } from "./rpc.js"
 import type {
   ChatMessage,
   ItemKind,
@@ -373,7 +373,9 @@ export default Plugin.define({
     const panelInputs = new Map<string, PanelInput>()
     const slotCleanups: Array<() => void> = []
     const restoreTimers = new Set<ReturnType<typeof setTimeout>>()
+    const activeRefreshCounts = new Map<string, number>()
     let ticker: ReturnType<typeof setInterval> | undefined
+    let pollTimer: ReturnType<typeof setInterval> | undefined
     let disposed = false
 
     const showToast = (
@@ -384,17 +386,38 @@ export default Plugin.define({
       context.ui.toast.show({ title, message, variant, duration: 3500 })
     }
 
+    const isSnapshotWaiting = (s: SessionSnapshot): boolean =>
+      s.pendingClose !== null ||
+      s.chat.some((m) => m.kind === "you" && (m.status === "queued" || m.status === "thinking"))
+
     const syncTicker = (): void => {
-      const active = Object.values(state.snapshots).some(
-        (snapshot) =>
-          snapshot.pendingClose !== null ||
-          snapshot.chat.some((message) => message.kind === "you" && message.status === "thinking"),
-      )
+      const active = Object.values(state.snapshots).some(isSnapshotWaiting)
       if (active && ticker === undefined) {
         ticker = setInterval(() => setState("now", Date.now()), 1000)
       } else if (!active && ticker !== undefined) {
         clearInterval(ticker)
         ticker = undefined
+      }
+      // ponytail: SSE-less fallback poll while a DISCUSS reply is pending; gated by in-flight count.
+      if (active && pollTimer === undefined) {
+        pollTimer = setInterval(() => {
+          if (disposed) return
+          const panelOpen = context.ui.panel.current()?.name === PANEL_NAME
+          const activeVisibleID = panelOpen ? (activePanelSessionID() ?? routedSessionID()) : undefined
+          for (const [sid, snap] of Object.entries(state.snapshots)) {
+            if (isSnapshotWaiting(snap) && !activeRefreshCounts.get(sid)) {
+              void refreshSnapshot(
+                sid,
+                panelOpen && sid === activeVisibleID && snap.pendingClose !== null
+                  ? { closeOnEmpty: true, returnFocusOnEmpty: true }
+                  : {},
+              )
+            }
+          }
+        }, 2500)
+      } else if (!active && pollTimer !== undefined) {
+        clearInterval(pollTimer)
+        pollTimer = undefined
       }
     }
 
@@ -546,12 +569,19 @@ export default Plugin.define({
      * Focus enters the panel only when the user explicitly clicks inside it.
      */
     const openPanelWithoutStealingFocus = (sessionID: string): void => {
-      if (context.ui.panel.current()?.name === PANEL_NAME) return
+      if (context.ui.panel.current()?.name === PANEL_NAME) {
+        // Re-trigger while already open: refresh the panel's cached snapshot unless one is in flight.
+        const targetID = activePanelSessionID() ?? sessionID
+        if (!activeRefreshCounts.get(targetID)) void refreshSnapshot(targetID)
+        return
+      }
       pendingEmptyActions.delete(sessionID)
       rememberChatFocus(sessionID)
       const prev = context.renderer.currentFocusedRenderable
       setState("keyboardArmed", sessionID, false)
       context.ui.panel.open(PANEL_NAME)
+      // Always refresh on open (even when cached) unless a refresh is already in flight.
+      if (!activeRefreshCounts.get(sessionID)) void refreshSnapshot(sessionID)
       const restore = () => {
         if (
           disposed ||
@@ -709,6 +739,7 @@ export default Plugin.define({
         closeOnEmpty: (pending?.closeOnEmpty ?? false) || opts.closeOnEmpty === true,
         returnFocusOnEmpty: (pending?.returnFocusOnEmpty ?? false) || opts.returnFocusOnEmpty === true,
       })
+      activeRefreshCounts.set(sessionID, (activeRefreshCounts.get(sessionID) ?? 0) + 1)
       try {
         if (!context.data.session.get(sessionID)?.location && !locationsBySession.has(sessionID)) {
           await context.data.session.sync(sessionID).catch(() => undefined)
@@ -756,14 +787,20 @@ export default Plugin.define({
         if (!disposed && !state.snapshots[sessionID]) {
           const msg = errorMessage(error)
           if (msg.includes("rpc.unavailable") || msg.includes("RPC is unavailable")) {
-            setTimeout(() => {
+            const retryTimer = setTimeout(() => {
+              restoreTimers.delete(retryTimer)
               if (!disposed && !state.snapshots[sessionID]) void refreshSnapshot(sessionID)
             }, 1200)
+            restoreTimers.add(retryTimer)
           } else {
             showToast(`Could not load this session: ${msg}`, "error")
           }
         }
         return false
+      } finally {
+        const remaining = (activeRefreshCounts.get(sessionID) ?? 1) - 1
+        if (remaining <= 0) activeRefreshCounts.delete(sessionID)
+        else activeRefreshCounts.set(sessionID, remaining)
       }
     }
 
@@ -797,6 +834,13 @@ export default Plugin.define({
       const route = context.ui.router.current()
       return route.type === "session" ? route.sessionID : undefined
     }
+
+    const activePanelSessionID = (): string | undefined => {
+      const panel = context.ui.panel.current()
+      return panel?.name === PANEL_NAME ? panel.sessionID : undefined
+    }
+
+    const visibleSessionID = (): string | undefined => activePanelSessionID() ?? routedSessionID()
 
     const openPanel = (toggle = false): void => {
       const panel = context.ui.panel.current()
@@ -2519,42 +2563,64 @@ export default Plugin.define({
 
     const unsubscribePluginUpdated = context.data.on("plugin.updated", () => {
       const sid = routedSessionID()
-      if (sid && !state.snapshots[sid]) void refreshSnapshot(sid)
+      if (sid) void refreshSnapshot(sid)
     })
 
-    const unsubscribeChanged = rpc.events.on("changed", (event) => {
+    const unsubscribeServerConnected = context.data.on("server.connected", () => {
+      if (disposed) return
+      const sid = visibleSessionID()
+      if (sid) void refreshSnapshot(sid)
+    })
+
+    const refreshAfterReconnect = (): void => {
+      if (disposed) return
+      const sid = visibleSessionID() ?? routedSessionID()
+      if (sid) void refreshSnapshot(sid)
+      for (const [key, snap] of Object.entries(state.snapshots)) {
+        if (key !== sid && isSnapshotWaiting(snap)) void refreshSnapshot(key)
+      }
+    }
+
+    const unsubscribeChanged = subscribeChanged(rpc.events, (event) => {
       const change = readChangedEvent(event.data)
       if (!change || disposed) return
       if (event.location) locationsBySession.set(change.sessionID, event.location)
 
       const routeSessionID = routedSessionID()
       const panel = context.ui.panel.current()
-      const visibleSessionID = panel?.name === PANEL_NAME ? panel.sessionID : routeSessionID
+      const currentVisibleID = panel?.name === PANEL_NAME ? panel.sessionID : routeSessionID
+      const visibleMatchesChange =
+        Boolean(currentVisibleID) &&
+        (currentVisibleID === change.sessionID ||
+          state.snapshots[currentVisibleID as string]?.sessionID === change.sessionID)
       const isTargetEmptying =
-        (change.reason === "answered" || change.reason === "withdrawn") &&
-        change.sessionID === visibleSessionID
-      const panelShowingTarget = panel?.name === PANEL_NAME && panel.sessionID === visibleSessionID
+        (change.reason === "answered" || change.reason === "withdrawn") && visibleMatchesChange
+      const panelShowingTarget = panel?.name === PANEL_NAME && panel.sessionID === currentVisibleID
+      const panelFocusID =
+        visibleMatchesChange && currentVisibleID ? currentVisibleID : change.sessionID
       const wasInPanel =
         isTargetEmptying &&
-        (panelInputs.get(change.sessionID)?.focused === true ||
-          state.panelFocused[change.sessionID] === true ||
-          state.keyboardArmed[change.sessionID] === true ||
-          state.inputFocused[change.sessionID] === true)
-      if (visibleSessionID) {
-        void refreshSnapshot(visibleSessionID, {
+        (panelInputs.get(panelFocusID)?.focused === true ||
+          state.panelFocused[panelFocusID] === true ||
+          state.keyboardArmed[panelFocusID] === true ||
+          state.inputFocused[panelFocusID] === true)
+      if (currentVisibleID) {
+        void refreshSnapshot(currentVisibleID, {
           closeOnEmpty: isTargetEmptying && panelShowingTarget,
           returnFocusOnEmpty: wasInPanel,
         })
       }
-      if (change.sessionID !== visibleSessionID && state.snapshots[change.sessionID]) {
-        void refreshSnapshot(change.sessionID)
+      for (const [cachedKey, snap] of Object.entries(state.snapshots)) {
+        if (cachedKey !== currentVisibleID && (cachedKey === change.sessionID || snap.sessionID === change.sessionID)) {
+          void refreshSnapshot(cachedKey)
+        }
       }
 
       if (change.reason !== "posted") return
       const alreadyFocused =
         panel?.name === PANEL_NAME &&
-        panel.sessionID === change.sessionID &&
-        state.panelFocused[change.sessionID] === true
+        panel.sessionID === panelFocusID &&
+        state.panelFocused[panelFocusID] === true
       if (!alreadyFocused) {
         context.ui.toast.show({
           title: "Attention",
@@ -2575,15 +2641,21 @@ export default Plugin.define({
           .catch(() => undefined)
       }
 
-      if (context.options.autoOpenPanel !== false && routeSessionID === change.sessionID) {
-        const currentFocused = selectedOpenItem(change.sessionID)
+      const routedTargetID =
+        routeSessionID &&
+        (routeSessionID === change.sessionID ||
+          state.snapshots[routeSessionID]?.sessionID === change.sessionID)
+          ? routeSessionID
+          : undefined
+      if (context.options.autoOpenPanel !== false && routedTargetID) {
+        const currentFocused = selectedOpenItem(routedTargetID)
         if (change.itemID && (!currentFocused || (change.urgency === "blocking" && currentFocused.urgency !== "blocking"))) {
-          focusItem(change.sessionID, change.itemID)
+          focusItem(routedTargetID, change.itemID)
         }
         // Passive arrival opens the panel WITHOUT stealing focus from the main prompt
-        openPanelWithoutStealingFocus(change.sessionID)
+        openPanelWithoutStealingFocus(routedTargetID)
       }
-    })
+    }, refreshAfterReconnect)
 
     slotCleanups.push(
       context.ui.slot({
@@ -2603,12 +2675,16 @@ export default Plugin.define({
     return () => {
       disposed = true
       unsubscribePluginUpdated()
+      unsubscribeServerConnected()
       unsubscribeChanged()
       for (const cleanup of slotCleanups) cleanup()
       for (const timer of restoreTimers) clearTimeout(timer)
       restoreTimers.clear()
       if (ticker !== undefined) clearInterval(ticker)
       ticker = undefined
+      if (pollTimer !== undefined) clearInterval(pollTimer)
+      pollTimer = undefined
+      activeRefreshCounts.clear()
       inFlightSnapshots.clear()
       pendingEmptyActions.clear()
       inputRefs.clear()

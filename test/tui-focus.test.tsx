@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test"
 import { testRender, useRenderer } from "@opentui/solid"
 import type { InputRenderable } from "@opentui/core"
 import { Show, createSignal, getOwner, onCleanup } from "solid-js"
+import { subscribeChanged } from "../src/rpc.js"
 import tuiPlugin from "../src/tui.js"
 import type { ChatMessage, OtherSessionSummary, PendingClose, QueueItem } from "../src/types.js"
 
@@ -59,6 +60,9 @@ interface HarnessOptions {
   options?: Record<string, unknown>
   blurChatOnClose?: boolean
   onBeforeSnapshot?: () => Promise<void> | void
+  useSubscribe?: boolean
+  panelSessionID?: string
+  routedSessionID?: string
 }
 
 async function mountHarness(opts: HarnessOptions) {
@@ -67,6 +71,58 @@ async function mountHarness(opts: HarnessOptions) {
   const otherSessions = [...(opts.otherSessions ?? [])]
   let staleOtherCount = opts.staleOtherCount ?? 0
   const clearStaleCalls: Array<{ sessionID: string; maxAgeMs?: number }> = []
+  let chatMessages: ChatMessage[] = [...(opts.chat ?? [])]
+  const snapshotSessionIDs: string[] = []
+  const dataHandlers = new Map<string, (ev: any) => void>()
+  let subscribeCalls = 0
+  // ponytail: controllable async-iterable SSE stream for reconnect tests.
+  function makeStream() {
+    const queue: any[] = []
+    let failure: unknown
+    let finished = false
+    let wake: (() => void) | undefined
+    const signalWait = () => {
+      const w = wake
+      wake = undefined
+      w?.()
+    }
+    return {
+      iterable: {
+        [Symbol.asyncIterator]() {
+          return {
+            async next(): Promise<any> {
+              for (;;) {
+                if (queue.length > 0) return { done: false, value: queue.shift() }
+                if (failure !== undefined) throw failure
+                if (finished) return { done: true, value: undefined }
+                await new Promise<void>((resolve) => {
+                  wake = resolve
+                })
+              }
+            },
+            async return(): Promise<any> {
+              finished = true
+              signalWait()
+              return { done: true, value: undefined }
+            },
+          }
+        },
+      },
+      push(ev: any) {
+        queue.push(ev)
+        signalWait()
+      },
+      fail(err: unknown) {
+        failure = err
+        signalWait()
+      },
+      end() {
+        finished = true
+        signalWait()
+      },
+    }
+  }
+  let currentStream: ReturnType<typeof makeStream> | undefined
   let changedCb: ((ev: any) => void) | undefined
   let panelSlot: ((panel: any) => any) | undefined
   let footerSlot: ((panel: any) => any) | undefined
@@ -93,13 +149,14 @@ async function mountHarness(opts: HarnessOptions) {
       theme: mockTheme,
       client: {
         rpc: () => ({
-          snapshot: async () => {
+          snapshot: async (args: { sessionID: string }) => {
+            snapshotSessionIDs.push(args?.sessionID ?? "s1")
             await opts.onBeforeSnapshot?.()
             return {
               sessionID: "s1",
               open: openItems,
               closed: closedItems,
-              chat: opts.chat ?? [],
+              chat: chatMessages,
               pendingClose: opts.pendingClose ?? null,
               liveActivity: {},
               otherSessions,
@@ -142,11 +199,25 @@ async function mountHarness(opts: HarnessOptions) {
               changedCb = cb
               return () => {}
             },
+            ...(opts.useSubscribe
+              ? {
+                  subscribe: (_name: string, _opts: any) => {
+                    subscribeCalls += 1
+                    currentStream = makeStream()
+                    return currentStream.iterable
+                  },
+                }
+              : {}),
           },
         }),
       },
       data: {
-        on: () => () => {},
+        on: (type: string, cb: (ev: any) => void) => {
+          dataHandlers.set(type, cb)
+          return () => {
+            if (dataHandlers.get(type) === cb) dataHandlers.delete(type)
+          }
+        },
         session: {
           get: (sessionID: string) => ({
             location: { directory: "/tmp" },
@@ -182,9 +253,9 @@ async function mountHarness(opts: HarnessOptions) {
       ui: {
         toast: { show: () => {} },
         dialog: { confirm: async () => true, prompt: async () => "" },
-        router: { current: () => ({ type: "session", sessionID: "s1" }), navigate: () => {} },
+        router: { current: () => ({ type: "session", sessionID: opts.routedSessionID ?? "s1" }), navigate: () => {} },
         panel: {
-          current: () => panelOpen() ? ({ name: "attention.panel", sessionID: "s1" }) : undefined,
+          current: () => panelOpen() ? ({ name: "attention.panel", sessionID: opts.panelSessionID ?? "s1" }) : undefined,
           open: () => {
             setPanelOpen(true)
             return true
@@ -208,7 +279,7 @@ async function mountHarness(opts: HarnessOptions) {
 
     const panelInput = {
       name: "attention.panel",
-      sessionID: "s1",
+      sessionID: opts.panelSessionID ?? "s1",
       width: opts.panelWidth ?? 50,
       get presentation() {
         return presentation()
@@ -320,6 +391,28 @@ async function mountHarness(opts: HarnessOptions) {
     sendChatCalls,
     emitChanged(data: Record<string, unknown>) {
       changedCb?.({ data })
+    },
+    snapshotSessionIDs,
+    resetSnapshotCalls() {
+      snapshotSessionIDs.length = 0
+    },
+    setChat(next: ChatMessage[]) {
+      chatMessages = next
+    },
+    get subscribeCalls() {
+      return subscribeCalls
+    },
+    failStream(err: unknown) {
+      currentStream?.fail(err)
+    },
+    endStream() {
+      currentStream?.end()
+    },
+    pushStreamEvent(data: Record<string, unknown>) {
+      currentStream?.push({ data })
+    },
+    emitServerConnected() {
+      dataHandlers.get("server.connected")?.({ type: "server.connected" })
     },
     async clickInPanel() {
       // Click inside the panel header area on the right pane (x=40, y=2)
@@ -1422,4 +1515,462 @@ describe("TUI attention focus return", () => {
       h.dispose()
     }
   })
+
+  test("reconnecting subscribe recovers after stream error and clean end, catching up on reconnect", async () => {
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "sub-item", title: "Subscribe item" })],
+      useSubscribe: true,
+    })
+    try {
+      await Bun.sleep(30)
+      await h.tr.renderOnce()
+      expect(h.subscribeCalls).toBe(1)
+
+      const baseline = h.snapshotSessionIDs.length
+      h.failStream(new Error("EventFeed.SubscriberOverflow"))
+      await Bun.sleep(900)
+      await h.tr.renderOnce()
+      expect(h.subscribeCalls).toBe(2)
+      // Catch-up refresh fires on reconnect before any new event arrives.
+      expect(h.snapshotSessionIDs.length).toBeGreaterThan(baseline)
+
+      const afterReconnect = h.snapshotSessionIDs.length
+      h.pushStreamEvent({ sessionID: "s1", reason: "updated" })
+      await Bun.sleep(80)
+      await h.tr.renderOnce()
+      expect(h.snapshotSessionIDs.length).toBeGreaterThan(afterReconnect)
+
+      const afterEvent = h.snapshotSessionIDs.length
+      h.endStream()
+      await Bun.sleep(900)
+      await h.tr.renderOnce()
+      expect(h.subscribeCalls).toBe(3)
+      expect(h.snapshotSessionIDs.length).toBeGreaterThan(afterEvent)
+
+      const afterSecondReconnect = h.snapshotSessionIDs.length
+      h.pushStreamEvent({ sessionID: "s1", reason: "updated" })
+      await Bun.sleep(80)
+      await h.tr.renderOnce()
+      expect(h.snapshotSessionIDs.length).toBeGreaterThan(afterSecondReconnect)
+
+      const beforeConnected = h.snapshotSessionIDs.length
+      h.emitServerConnected()
+      await Bun.sleep(80)
+      await h.tr.renderOnce()
+      expect(h.snapshotSessionIDs.length).toBeGreaterThan(beforeConnected)
+    } finally {
+      h.dispose()
+    }
+  }, 20000)
+
+  test("polls while a you message is thinking, without overlapping an in-flight refresh, rendering reply with zero SSE", async () => {
+    let gateSnapshot = false
+    let releaseSnapshot: (() => void) | undefined
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "poll-item", title: "Poll item" })],
+      height: 60,
+      chat: [
+        {
+          id: "you-poll",
+          kind: "you",
+          itemID: "poll-item",
+          text: "Working on it",
+          at: Date.now(),
+          status: "thinking",
+        },
+      ],
+      onBeforeSnapshot: async () => {
+        if (!gateSnapshot) return
+        await new Promise<void>((resolve) => {
+          releaseSnapshot = resolve
+        })
+      },
+    })
+    try {
+      await Bun.sleep(60)
+      await h.tr.renderOnce()
+      const baseline = h.snapshotSessionIDs.length
+
+      gateSnapshot = true
+      // First poll tick (~2.5s after the thinking snapshot was stored) starts a gated refresh.
+      await Bun.sleep(3000)
+      await h.tr.renderOnce()
+      expect(h.snapshotSessionIDs.length).toBe(baseline + 1)
+
+      h.setChat([
+        {
+          id: "you-poll",
+          kind: "you",
+          itemID: "poll-item",
+          text: "Working on it",
+          at: Date.now(),
+          status: "answered",
+        },
+        {
+          id: "assistant-poll",
+          kind: "assistant",
+          itemID: "poll-item",
+          text: "Polling reply landed",
+          at: Date.now(),
+        },
+      ])
+      // Next poll tick must not overlap the in-flight refresh.
+      await Bun.sleep(2600)
+      await h.tr.renderOnce()
+      expect(h.snapshotSessionIDs.length).toBe(baseline + 1)
+
+      gateSnapshot = false
+      releaseSnapshot?.()
+      await Bun.sleep(120)
+      await h.tr.renderOnce()
+      await h.clickTab("Discuss")
+      expect(h.tr.captureCharFrame()).toContain("Polling reply landed")
+    } finally {
+      gateSnapshot = false
+      releaseSnapshot?.()
+      h.dispose()
+    }
+  }, 20000)
+
+  test("polls while a you message is queued and renders the completed reply with zero SSE", async () => {
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "queued-item", title: "Queued item" })],
+      height: 60,
+      chat: [
+        {
+          id: "you-queued",
+          kind: "you",
+          itemID: "queued-item",
+          text: "Queued question",
+          at: Date.now(),
+          status: "queued",
+        },
+      ],
+    })
+    try {
+      await Bun.sleep(60)
+      await h.tr.renderOnce()
+      const baseline = h.snapshotSessionIDs.length
+      h.setChat([
+        {
+          id: "you-queued",
+          kind: "you",
+          itemID: "queued-item",
+          text: "Queued question",
+          at: Date.now(),
+          status: "answered",
+        },
+        {
+          id: "assistant-queued",
+          kind: "assistant",
+          itemID: "queued-item",
+          text: "Queued reply landed",
+          at: Date.now(),
+        },
+      ])
+      await Bun.sleep(2800)
+      await h.tr.renderOnce()
+      expect(h.snapshotSessionIDs.length).toBeGreaterThan(baseline)
+      await h.clickTab("Discuss")
+      expect(h.tr.captureCharFrame()).toContain("Queued reply landed")
+    } finally {
+      h.dispose()
+    }
+  }, 20000)
+
+  test("reopening the panel refreshes an already-cached snapshot instead of staying on stale thinking", async () => {
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "reopen-item", title: "Reopen item" })],
+      height: 60,
+      chat: [
+        {
+          id: "you-reopen",
+          kind: "you",
+          itemID: "reopen-item",
+          text: "Still thinking?",
+          at: Date.now(),
+          status: "thinking",
+        },
+      ],
+    })
+    try {
+      await Bun.sleep(60)
+      await h.tr.renderOnce()
+      h.setChat([
+        {
+          id: "you-reopen",
+          kind: "you",
+          itemID: "reopen-item",
+          text: "Still thinking?",
+          at: Date.now(),
+          status: "answered",
+        },
+        {
+          id: "assistant-reopen",
+          kind: "assistant",
+          itemID: "reopen-item",
+          text: "Reopened reply landed",
+          at: Date.now(),
+        },
+      ])
+      h.runPanelCommand("attention.open")
+      expect(h.panelOpen).toBe(false)
+      const baseline = h.snapshotSessionIDs.length
+      h.runPanelCommand("attention.open")
+      expect(h.panelOpen).toBe(true)
+      await Bun.sleep(120)
+      await h.tr.renderOnce()
+      expect(h.snapshotSessionIDs.length).toBeGreaterThan(baseline)
+      await h.clickTab("Discuss")
+      expect(h.tr.captureCharFrame()).toContain("Reopened reply landed")
+    } finally {
+      h.dispose()
+    }
+  }, 20000)
+
+  test("child-keyed cached snapshot refreshes when a changed event arrives for its root sessionID", async () => {
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "child-item", title: "Child item" })],
+      panelSessionID: "ses_child",
+    })
+    try {
+      await Bun.sleep(60)
+      await h.tr.renderOnce()
+      h.runPanelCommand("attention.open")
+      expect(h.panelOpen).toBe(false)
+      h.resetSnapshotCalls()
+      h.emitChanged({ sessionID: "s1", reason: "updated" })
+      await Bun.sleep(80)
+      await h.tr.renderOnce()
+      expect(h.snapshotSessionIDs).toContain("ses_child")
+      expect(h.snapshotSessionIDs).toContain("s1")
+    } finally {
+      h.dispose()
+    }
+  }, 20000)
+
+  test("child-keyed panel returns focus on empty when changed arrives for its root sessionID", async () => {
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "child-empty", title: "Child emptying item" })],
+      panelSessionID: "ses_child",
+      routedSessionID: "ses_child",
+      options: { autoCloseWhenEmpty: false },
+    })
+    try {
+      await h.clickInPanel()
+      expect(h.panelFocused).toBe(true)
+      expect(h.chatInput.focused).toBe(false)
+
+      h.setOpenItems([])
+      h.emitChanged({ sessionID: "s1", reason: "answered", itemID: "child-empty" })
+      await Bun.sleep(80)
+      await h.tr.renderOnce()
+
+      expect(h.panelOpen).toBe(true)
+      expect(h.panelFocused).toBe(false)
+      expect(h.dispatched).toContain("pane.focus.left")
+      expect(h.chatInput.focused).toBe(true)
+    } finally {
+      h.dispose()
+    }
+  }, 20000)
+
+  test("non-routed cached waiting snapshot is polled and updated with zero SSE", async () => {
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "poll-other", title: "Poll other item" })],
+      height: 60,
+      panelSessionID: "ses_child",
+      chat: [
+        {
+          id: "you-other",
+          kind: "you",
+          itemID: "poll-other",
+          text: "Still thinking elsewhere",
+          at: Date.now(),
+          status: "thinking",
+        },
+      ],
+    })
+    try {
+      await Bun.sleep(60)
+      await h.tr.renderOnce()
+      h.runPanelCommand("attention.open")
+      expect(h.panelOpen).toBe(false)
+      const baseline = h.snapshotSessionIDs.length
+
+      h.setChat([
+        {
+          id: "you-other",
+          kind: "you",
+          itemID: "poll-other",
+          text: "Still thinking elsewhere",
+          at: Date.now(),
+          status: "answered",
+        },
+        {
+          id: "assistant-other",
+          kind: "assistant",
+          itemID: "poll-other",
+          text: "Non-routed reply landed",
+          at: Date.now(),
+        },
+      ])
+      await Bun.sleep(2800)
+      await h.tr.renderOnce()
+      expect(h.snapshotSessionIDs.slice(baseline)).toContain("ses_child")
+
+      h.runPanelCommand("attention.open")
+      await Bun.sleep(60)
+      await h.tr.renderOnce()
+      await h.clickTab("Discuss")
+      expect(h.tr.captureCharFrame()).toContain("Non-routed reply landed")
+    } finally {
+      h.dispose()
+    }
+  }, 20000)
+})
+
+describe("subscribeChanged", () => {
+  function makeStream(opts: { rejectPendingOnReturn?: boolean } = {}) {
+    const queue: any[] = []
+    let wake: (() => void) | undefined
+    let rejectPending: ((err: unknown) => void) | undefined
+    let finished = false
+    let returnCalls = 0
+    const signalWait = () => {
+      const w = wake
+      wake = undefined
+      w?.()
+    }
+    return {
+      get returnCalls() {
+        return returnCalls
+      },
+      iterable: {
+        [Symbol.asyncIterator]() {
+          return {
+            next(): Promise<any> {
+              return new Promise<any>((resolve, reject) => {
+                const tryResolve = () => {
+                  if (queue.length > 0) {
+                    resolve({ done: false, value: queue.shift() })
+                    return true
+                  }
+                  if (finished) {
+                    resolve({ done: true, value: undefined })
+                    return true
+                  }
+                  return false
+                }
+                if (tryResolve()) return
+                rejectPending = reject
+                wake = () => {
+                  rejectPending = undefined
+                  tryResolve()
+                }
+              })
+            },
+            async return(): Promise<any> {
+              returnCalls += 1
+              finished = true
+              const reject = rejectPending
+              rejectPending = undefined
+              wake = undefined
+              if (opts.rejectPendingOnReturn) reject?.(new Error("stream closed"))
+              else signalWait()
+              return { done: true, value: undefined }
+            },
+          }
+        },
+      },
+      push(value: any) {
+        queue.push(value)
+        signalWait()
+      },
+    }
+  }
+
+  test("handler throw does not close the stream or trigger reconnect", async () => {
+    const stream = makeStream()
+    let subscribeCalls = 0
+    const seen: number[] = []
+    const unsubscribe = subscribeChanged(
+      {
+        subscribe: () => {
+          subscribeCalls += 1
+          return stream.iterable
+        },
+        on: () => () => {},
+      },
+      (value: number) => {
+        seen.push(value)
+        if (value === 1) throw new Error("handler boom")
+      },
+    )
+    try {
+      stream.push(1)
+      stream.push(2)
+      await Bun.sleep(80)
+      expect(seen).toEqual([1, 2])
+      expect(subscribeCalls).toBe(1)
+      expect(stream.returnCalls).toBe(0)
+    } finally {
+      unsubscribe()
+    }
+  })
+
+  test("unsubscribe calls iter.return() and stops cleanly even when iter.next() ignores AbortSignal", async () => {
+    const stream = makeStream({ rejectPendingOnReturn: true })
+    let subscribeCalls = 0
+    const seen: unknown[] = []
+    const unsubscribe = subscribeChanged(
+      {
+        subscribe: () => {
+          subscribeCalls += 1
+          return stream.iterable
+        },
+        on: () => () => {},
+      },
+      (value: unknown) => {
+        seen.push(value)
+      },
+    )
+    await Bun.sleep(30)
+    unsubscribe()
+    await Bun.sleep(80)
+    expect(stream.returnCalls).toBeGreaterThanOrEqual(1)
+    stream.push("late")
+    await Bun.sleep(80)
+    expect(seen).toEqual([])
+    expect(subscribeCalls).toBe(1)
+  })
+
+  test("synchronous throw from subscribe() backs off and reconnects cleanly", async () => {
+    const stream = makeStream()
+    let subscribeCalls = 0
+    const seen: string[] = []
+    const unsubscribe = subscribeChanged(
+      {
+        subscribe: () => {
+          subscribeCalls += 1
+          if (subscribeCalls < 3) throw new Error("subscribe boom")
+          return stream.iterable
+        },
+        on: () => () => {},
+      },
+      (value: string) => {
+        seen.push(value)
+      },
+    )
+    try {
+      const deadline = Date.now() + 4000
+      while (subscribeCalls < 3 && Date.now() < deadline) await Bun.sleep(50)
+      expect(subscribeCalls).toBeGreaterThanOrEqual(3)
+      stream.push("recovered")
+      await Bun.sleep(80)
+      expect(seen).toEqual(["recovered"])
+    } finally {
+      unsubscribe()
+    }
+  }, 20000)
 })

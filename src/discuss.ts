@@ -213,7 +213,10 @@ export type DiscussResult =
 export class DiscussRunner {
   /** Maps active scratch discuss sessionID -> metadata (used by hooks in index.ts). */
   readonly activeSessions = new Map<string, DiscussSessionMeta>()
-  private readonly controllersByItem = new Map<string, Set<AbortController>>()
+  private readonly controllersByItem = new Map<
+    string,
+    Set<{ ownerMessageID: string; controller: AbortController }>
+  >()
   private allowedWorktrees: string[] = []
   private worktreesLoadedAt = 0
 
@@ -243,7 +246,18 @@ export class DiscussRunner {
     const set = this.controllersByItem.get(itemID)
     if (!set) return
     this.controllersByItem.delete(itemID)
-    for (const c of set) c.abort()
+    for (const entry of set) entry.controller.abort()
+  }
+
+  stopForOwner(itemID: string, ownerMessageID: string): void {
+    const set = this.controllersByItem.get(itemID)
+    if (!set) return
+    for (const entry of [...set]) {
+      if (entry.ownerMessageID !== ownerMessageID) continue
+      set.delete(entry)
+      entry.controller.abort()
+    }
+    if (set.size === 0) this.controllersByItem.delete(itemID)
   }
 
   stopAll(): void {
@@ -272,12 +286,13 @@ export class DiscussRunner {
     onActivity: (line: string) => void
   }): Promise<DiscussResult> {
     const controller = new AbortController()
+    const entry = { ownerMessageID: input.ownerMessageID, controller }
     let set = this.controllersByItem.get(input.item.id)
     if (!set) {
       set = new Set()
       this.controllersByItem.set(input.item.id, set)
     }
-    set.add(controller)
+    set.add(entry)
 
     let timedOut = false
     const timer = setTimeout(() => {
@@ -287,18 +302,38 @@ export class DiscussRunner {
 
     const startedAt = Date.now()
     let scratchID: string | undefined
+    let started = false
+    let onAbort: (() => void) | undefined
+    const abortResult = (): DiscussResult => ({
+      ok: false,
+      aborted: !timedOut,
+      reason: !timedOut
+        ? "Cancelled."
+        : started
+          ? `DISCUSS timed out after ${Math.round(input.timeoutMs / 1000)}s. Press Retry.`
+          : "Timed out before starting. Press Retry.",
+    })
 
-    try {
+    // ponytail: hard-deadline race — an abort-blind host call must never strand "thinking".
+    let rejectAbort: ((error: Error) => void) | undefined
+    const onRaceAbort = () => rejectAbort?.(new Error("aborted"))
+    const abortPromise = new Promise<never>((_, reject) => {
+      rejectAbort = reject
+      if (controller.signal.aborted) reject(new Error("aborted"))
+      else controller.signal.addEventListener("abort", onRaceAbort, { once: true })
+    })
+    abortPromise.catch(() => undefined)
+
+    const execute = async (): Promise<DiscussResult> => {
       const model = await resolveFastModel(this.ctx, input.modelSpec, input.item.sessionID)
+      if (controller.signal.aborted) return abortResult()
       const modelLabel = model ? `${model.providerID}/${model.id}${model.variant ? `#${model.variant}` : ""}` : "default"
 
       const [recentSessionReplies, rules] = await Promise.all([
         getRecentAssistantReplies(this.ctx, input.item.sessionID, 4),
         Promise.resolve(loadStandingRules(this.ctx.location.directory)),
       ])
-      if (controller.signal.aborted) {
-        return { ok: false, aborted: !timedOut, reason: timedOut ? "Timed out before starting. Press Retry." : "Cancelled." }
-      }
+      if (controller.signal.aborted) return abortResult()
 
       const systemPrompt = discussSystemPrompt(input.item, modelLabel, rules)
       const userPrompt = discussUserPrompt({
@@ -319,8 +354,21 @@ export class DiscussRunner {
         metadata: { attentionDiscuss: true, itemID: input.item.id, rootSessionID: input.item.rootSessionID },
         permissions: READ_ONLY_PERMISSIONS,
       })
+      if (controller.signal.aborted) {
+        // create resolved late after the deadline: remove it without touching activeSessions/prompt.
+        void this.ctx.session.remove({ sessionID: created.id }).catch(() => undefined)
+        return abortResult()
+      }
       scratchID = created.id
+      onAbort = () => {
+        if (scratchID) {
+          void this.ctx.session.interrupt({ sessionID: scratchID, resume: false }).catch(() => undefined)
+        }
+      }
+      controller.signal.addEventListener("abort", onAbort, { once: true })
+      if (controller.signal.aborted) return abortResult()
       await this.ctx.session.update({ sessionID: scratchID, archived: true }).catch(() => undefined)
+      if (controller.signal.aborted) return abortResult()
 
       const meta: DiscussSessionMeta = {
         systemPrompt,
@@ -334,13 +382,7 @@ export class DiscussRunner {
       }
       this.activeSessions.set(scratchID, meta)
 
-      const onAbort = () => {
-        if (scratchID) {
-          void this.ctx.session.interrupt({ sessionID: scratchID, resume: false }).catch(() => undefined)
-        }
-      }
-      controller.signal.addEventListener("abort", onAbort, { once: true })
-
+      started = true
       try {
         await this.ctx.session.prompt({
           sessionID: scratchID,
@@ -348,22 +390,16 @@ export class DiscussRunner {
           delivery: "steer",
           resume: true,
         })
+        if (controller.signal.aborted) return abortResult()
         await this.ctx.session.wait({ sessionID: scratchID }, { signal: controller.signal })
+        if (controller.signal.aborted) return abortResult()
       } finally {
-        controller.signal.removeEventListener("abort", onAbort)
+        if (onAbort) controller.signal.removeEventListener("abort", onAbort)
       }
-
-      if (controller.signal.aborted) {
-        return {
-          ok: false,
-          aborted: !timedOut,
-          reason: timedOut
-            ? `DISCUSS timed out after ${Math.round(input.timeoutMs / 1000)}s. Press Retry.`
-            : "Cancelled.",
-        }
-      }
+      if (controller.signal.aborted) return abortResult()
 
       const messages = await this.ctx.session.context({ sessionID: scratchID })
+      if (controller.signal.aborted) return abortResult()
       const assistantTexts: string[] = []
       let usedModel = modelLabel
       for (const msg of messages) {
@@ -387,22 +423,23 @@ export class DiscussRunner {
         seconds: secondsBetween(startedAt, Date.now()),
         checked: [...meta.checked],
       }
+    }
+
+    const executePromise = execute()
+    executePromise.catch(() => undefined)
+
+    try {
+      return await Promise.race([executePromise, abortPromise])
     } catch (error) {
-      if (controller.signal.aborted) {
-        return {
-          ok: false,
-          aborted: !timedOut,
-          reason: timedOut
-            ? `DISCUSS timed out after ${Math.round(input.timeoutMs / 1000)}s. Press Retry.`
-            : "Cancelled.",
-        }
-      }
+      if (controller.signal.aborted) return abortResult()
       const msg = error instanceof Error ? error.message : String(error)
       return { ok: false, aborted: false, reason: `DISCUSS failed: ${msg.slice(0, 140)}. Press Retry.` }
     } finally {
       clearTimeout(timer)
+      controller.signal.removeEventListener("abort", onRaceAbort)
+      if (onAbort) controller.signal.removeEventListener("abort", onAbort)
       const current = this.controllersByItem.get(input.item.id)
-      current?.delete(controller)
+      current?.delete(entry)
       if (current && current.size === 0) this.controllersByItem.delete(input.item.id)
       if (scratchID) {
         this.activeSessions.delete(scratchID)

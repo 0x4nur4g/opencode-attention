@@ -27,7 +27,7 @@ import type {
   QueueItem,
   SessionSnapshot,
 } from "./types.js"
-import { AttentionRpc } from "./rpc.js"
+import { AttentionRpc, subscribeChanged } from "./rpc.js"
 
 type ViewMode = "focus" | "inbox"
 
@@ -502,7 +502,12 @@ export default Plugin.define({
       const keys = current?.keys ?? new Set<string>()
       try {
         const rpc = client.rpc(AttentionRpc)
-        const stop = rpc.events.on("changed", (event) => handleChanged(server.id, event))
+        const stop = subscribeChanged(rpc.events, (event) => handleChanged(server.id, event), () => {
+          for (const key of keys) {
+            const connection = connections.get(key)
+            if (connection?.initialized) void refresh(connection)
+          }
+        })
         feeds.set(server.id, { client, stop, keys })
         if (current) {
           for (const key of keys) {

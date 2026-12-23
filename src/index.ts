@@ -86,6 +86,7 @@ export async function setupAttention(ctx: ServerContext) {
   const liveActivityByRoot = new Map<string, Record<string, string>>()
   const inFlightAnswer = new Set<string>()
   const inFlightChat = new Set<string>()
+  const queuedChat = new Set<string>()
   const discussChainByItem = new Map<string, Promise<void>>()
   const recoveredRoots = new Set<string>()
   const postedIdsInTurn = new Map<string, Set<string>>() // sessionID -> item IDs posted via attention_post since last idle
@@ -320,8 +321,11 @@ export async function setupAttention(ctx: ServerContext) {
           }
         } catch (err) {
           const reason = err instanceof Error ? err.message : String(err)
-          // Roll back item to open so the user never loses their pending decision
-          store.putItem(original)
+          // Roll back item to open so the user never loses their pending decision,
+          // unless another location updated/withdrew it while the prompt was in flight.
+          store.syncSessionFromDisk(input.rootID)
+          const latest = store.getItem(input.rootID, item.id)
+          if (!latest || latest.updatedAt === updated.updatedAt) store.putItem(original)
           store.appendAnswerLog({
             ts: answeredAt,
             sessionID: item.sessionID,
@@ -423,11 +427,13 @@ export async function setupAttention(ctx: ServerContext) {
 
   function enqueueDiscuss(rootID: string, itemID: string, ownerMessageID: string): Promise<void> {
     const key = `${rootID}:${itemID}`
+    queuedChat.add(ownerMessageID)
     const prev = discussChainByItem.get(key) ?? Promise.resolve()
     const next = prev
       .catch(() => undefined)
       .then(() => runDiscussForOwner(rootID, ownerMessageID))
       .finally(() => {
+        queuedChat.delete(ownerMessageID)
         if (discussChainByItem.get(key) === next) discussChainByItem.delete(key)
       })
     discussChainByItem.set(key, next)
@@ -477,6 +483,9 @@ export async function setupAttention(ctx: ServerContext) {
       })
 
       setLiveActivity(rootID, ownerMessageID, undefined)
+
+      // Cancelled-and-deleted while running: never append an orphaned assistant reply.
+      if (!store.getChat(rootID).some((m) => m.id === ownerMessageID && m.kind === "you")) return
 
       if (!result.ok) {
         const stillOpen = store.getItem(rootID, item.id)?.status === "open"
@@ -530,6 +539,19 @@ export async function setupAttention(ctx: ServerContext) {
           ])
         }
       }
+    } catch (error) {
+      setLiveActivity(rootID, ownerMessageID, undefined)
+      const ownerNow = store
+        .getChat(rootID)
+        .find((m): m is Extract<ChatMessage, { kind: "you" }> => m.id === ownerMessageID && m.kind === "you")
+      if (ownerNow && (ownerNow.status === "queued" || ownerNow.status === "thinking")) {
+        const msg = error instanceof Error ? error.message : String(error)
+        setOwnMessage(rootID, ownerMessageID, {
+          status: "failed",
+          since: undefined,
+          reason: `DISCUSS failed: ${msg.slice(0, 140)}. Press Retry.`,
+        })
+      }
     } finally {
       inFlightChat.delete(ownerMessageID)
     }
@@ -540,9 +562,10 @@ export async function setupAttention(ctx: ServerContext) {
     snapshot: async (rawInput) => {
       const { sessionID } = rawInput as { sessionID: string }
       const { rootID } = await resolveRootSession(sessionID)
+      store.syncSessionFromDisk(rootID)
       if (!recoveredRoots.has(rootID)) {
         recoveredRoots.add(rootID)
-        const waitingIDs = store.recoverChatOnReload(rootID)
+        const waitingIDs = store.recoverChatOnReload(rootID, new Set([...inFlightChat, ...queuedChat]))
         const chat = store.getChat(rootID)
         for (const waitingID of waitingIDs) {
           const msg = chat.find((m) => m.id === waitingID)
@@ -550,6 +573,32 @@ export async function setupAttention(ctx: ServerContext) {
         }
       }
       const now = Date.now()
+      // ponytail: sweep stale thinking/queued rows every snapshot; in-flight/queued runs are never orphans.
+      const STALE_CHAT_GRACE_MS = 5_000
+      const hardDeadlineMs = options.discuss.timeoutMs + 15_000
+      let sweepChanged = false
+      const sweptChat = store.getChat(rootID).map((m) => {
+        if (m.kind !== "you" || (m.status !== "thinking" && m.status !== "queued")) return m
+        const age = now - (m.since ?? m.at)
+        const active = inFlightChat.has(m.id) || queuedChat.has(m.id)
+        const pastHardCap = m.status === "thinking" && age > hardDeadlineMs
+        const orphaned = !active && age > STALE_CHAT_GRACE_MS
+        if (!orphaned && !pastHardCap) return m
+        sweepChanged = true
+        if (pastHardCap) {
+          discuss.stopForOwner(m.itemID, m.id)
+          setLiveActivity(rootID, m.id, undefined)
+        }
+        return {
+          ...m,
+          status: "failed" as const,
+          since: undefined,
+          reason: pastHardCap
+            ? `DISCUSS timed out after ${Math.round(options.discuss.timeoutMs / 1000)}s. Press Retry.`
+            : "DISCUSS stopped before replying. Press Retry.",
+        }
+      })
+      if (sweepChanged) updateChatList(rootID, () => sweptChat)
       const { activeSessions, staleOtherCount } = await classifyOtherSessions(rootID, STALE_OTHER_MS, now)
       const snap: SessionSnapshot = {
         sessionID: rootID,
@@ -692,9 +741,11 @@ export async function setupAttention(ctx: ServerContext) {
     retryChat: async (rawInput) => {
       const { sessionID, messageID } = rawInput as { sessionID: string; messageID: string }
       const { rootID } = await resolveRootSession(sessionID)
-      const owner = store.getChat(rootID).find((m) => m.id === messageID && m.kind === "you")
+      const owner = store
+        .getChat(rootID)
+        .find((m): m is Extract<ChatMessage, { kind: "you" }> => m.id === messageID && m.kind === "you")
       if (!owner) return { ok: false }
-      setOwnMessage(rootID, messageID, { status: "queued", reason: undefined })
+      setOwnMessage(rootID, messageID, { status: "queued", since: Date.now(), reason: undefined })
       void enqueueDiscuss(rootID, owner.itemID, messageID).catch(() => undefined)
       return { ok: true }
     },
@@ -702,10 +753,24 @@ export async function setupAttention(ctx: ServerContext) {
     cancelChat: async (rawInput) => {
       const { sessionID, itemID, messageID } = rawInput as { sessionID: string; itemID: string; messageID?: string }
       const { rootID } = await resolveRootSession(sessionID)
-      discuss.stopForItem(itemID)
+      store.syncSessionFromDisk(rootID)
       if (messageID) {
-        updateChatList(rootID, (list) => list.filter((m) => m.id !== messageID))
+        const target = store
+          .getChat(rootID)
+          .find((m): m is Extract<ChatMessage, { kind: "you" }> => m.id === messageID && m.kind === "you")
+        if (target?.status === "answered") {
+          void emitChanged({ sessionID: rootID, reason: "chat", itemID })
+          return { ok: true }
+        }
+        if (!target) return { ok: true }
+        if (target.status === "thinking") discuss.stopForOwner(itemID, messageID)
+        if (target.status === "thinking" || target.status === "queued" || target.status === "failed") {
+          setLiveActivity(rootID, messageID, undefined)
+          updateChatList(rootID, (list) => list.filter((m) => m.id !== messageID))
+        }
+        return { ok: true }
       }
+      discuss.stopForItem(itemID)
       return { ok: true }
     },
 

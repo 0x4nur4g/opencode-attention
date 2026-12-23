@@ -187,3 +187,89 @@ export const AttentionRpc = Rpc.define({
     },
   },
 })
+
+// ponytail: bounded reconnect loop; falls back to .on for clients/mocks without subscribe.
+export function subscribeChanged<E>(
+  events: {
+    subscribe?: (name: "changed", options: { signal: AbortSignal }) => AsyncIterable<E>
+    on: (name: "changed", handler: (event: E) => void) => () => void
+  },
+  handler: (event: E) => void,
+  onReconnect?: () => void,
+): () => void {
+  if (typeof events.subscribe !== "function") return events.on("changed", handler)
+  const controller = new AbortController()
+  let cancelSleep: (() => void) | undefined
+  let activeIter: AsyncIterator<unknown> | undefined
+  const sleep = (ms: number): Promise<void> =>
+    new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        cancelSleep = undefined
+        resolve()
+      }, ms)
+      cancelSleep = () => {
+        clearTimeout(timer)
+        cancelSleep = undefined
+        resolve()
+      }
+    })
+  void (async () => {
+    let attempt = 0
+    let delay = 500
+    while (!controller.signal.aborted) {
+      const started = Date.now()
+      try {
+        const stream = events.subscribe!("changed", { signal: controller.signal })
+        const iter = stream[Symbol.asyncIterator]() as AsyncIterator<unknown>
+        activeIter = iter
+        let nextPromise = iter.next() as Promise<IteratorResult<E>>
+        try {
+          if (attempt > 0 && !controller.signal.aborted) onReconnect?.()
+        } catch {
+          // ponytail: catch-up failure must not skip awaiting the pending stream event.
+        }
+        try {
+          for (;;) {
+            let onAbort: (() => void) | undefined
+            const abortPromise = new Promise<IteratorResult<E>>((resolve) => {
+              onAbort = () => resolve({ done: true, value: undefined as E })
+              if (controller.signal.aborted) onAbort()
+              else controller.signal.addEventListener("abort", onAbort, { once: true })
+            })
+            const cleanupAbort = () => {
+              if (onAbort) controller.signal.removeEventListener("abort", onAbort)
+            }
+            // Clean up the abort listener when nextPromise settles; swallow a losing nextPromise rejection.
+            void nextPromise.then(cleanupAbort, cleanupAbort)
+            void nextPromise.catch(() => undefined)
+            const result = await Promise.race([nextPromise, abortPromise])
+            cleanupAbort()
+            if (result.done || controller.signal.aborted) break
+            delay = 500
+            nextPromise = iter.next() as Promise<IteratorResult<E>>
+            try {
+              handler(result.value)
+            } catch {
+              // ponytail: handler failure must never tear down a healthy stream.
+            }
+          }
+        } finally {
+          void iter.return?.().catch(() => undefined)
+          if (activeIter === iter) activeIter = undefined
+        }
+      } catch {
+        // ponytail: stream errors (overflow/reset, sync subscribe throw) fall through to bounded backoff + reconnect.
+      }
+      if (controller.signal.aborted) break
+      if (Date.now() - started >= 5000) delay = 500
+      await sleep(delay)
+      delay = Math.min(delay * 2, 5000)
+      attempt += 1
+    }
+  })().catch(() => undefined)
+  return () => {
+    controller.abort()
+    cancelSleep?.()
+    void activeIter?.return?.().catch(() => undefined)
+  }
+}

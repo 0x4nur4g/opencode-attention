@@ -2,9 +2,9 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { resolveOptions, setupAttention, STALE_OTHER_MS } from "../src/index.js"
-import { resolveFastModel, stripHeavyVariant } from "../src/discuss.js"
+import { DiscussRunner, resolveFastModel, stripHeavyVariant } from "../src/discuss.js"
 import { parseReconcileResponse } from "../src/catcher.js"
-import type { ModelSpec, SessionSnapshot } from "../src/types.js"
+import type { ChatMessage, ModelSpec, SessionSnapshot } from "../src/types.js"
 import { ANSWER_LOG } from "../src/queue.js"
 import { AttentionStore } from "../src/store.js"
 
@@ -15,6 +15,20 @@ function makeTempDir(): string {
   const dir = mkdtempSync(join(base, "ny-server-test-"))
   tempDirs.push(dir)
   return dir
+}
+
+/** Simulates another location writing _chat.json directly (bypassing this process's store). */
+function writeExternalChat(queueDir: string, rootID: string, messages: unknown[], at = Date.now() + 5_000): void {
+  mkdirSync(join(queueDir, rootID), { recursive: true })
+  writeFileSync(join(queueDir, rootID, "_chat.json"), `${JSON.stringify({ at, messages }, null, 2)}\n`)
+}
+
+function readExternalChat(queueDir: string, rootID: string): any[] {
+  return JSON.parse(readFileSync(join(queueDir, rootID, "_chat.json"), "utf8")).messages
+}
+
+function youById(chat: readonly ChatMessage[], id: string): Extract<ChatMessage, { kind: "you" }> | undefined {
+  return chat.find((m): m is Extract<ChatMessage, { kind: "you" }> => m.id === id && m.kind === "you")
 }
 
 afterEach(() => {
@@ -1400,6 +1414,506 @@ describe("opencode-attention server plugin", () => {
       expect(bothFail.ok).toBe(false)
       const snap = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
       expect(snap.open.map((i) => i.id)).toEqual(["child-both-fail"])
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("cancelChat refuses to delete an answered message and emits chat changed", async () => {
+    const queueDir = makeTempDir()
+    const env = createMockContext({ queueDir, sessions: { ses_root: { id: "ses_root", title: "Main" } } })
+    const cleanup = await setupAttention(env.ctx)
+    try {
+      await env.tools.get("attention_post").execute(
+        { id: "answered-item", title: "Answered?", plainSummary: "Test.", options: ["Ok"] },
+        { sessionID: "ses_root", agent: "build" },
+      )
+      const sent = await env.rpcHandlers.sendChat!({ sessionID: "ses_root", itemID: "answered-item", text: "Is it safe?" }, {})
+      await Bun.sleep(50)
+      const before = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      expect(before.chat.some((m) => m.id === sent.messageID && m.kind === "you" && m.status === "answered")).toBe(true)
+      expect(before.chat.some((m) => m.kind === "assistant" && m.replyTo === sent.messageID)).toBe(true)
+
+      const eventsBefore = env.rpcEvents.length
+      const cancelled = await env.rpcHandlers.cancelChat!(
+        { sessionID: "ses_root", itemID: "answered-item", messageID: sent.messageID },
+        {},
+      )
+      expect(cancelled.ok).toBe(true)
+      const after = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      expect(after.chat.filter((m) => m.itemID === "answered-item")).toHaveLength(2)
+      expect(after.chat.some((m) => m.id === sent.messageID && m.kind === "you")).toBe(true)
+      expect(after.chat.some((m) => m.kind === "assistant" && m.replyTo === sent.messageID)).toBe(true)
+      expect(env.rpcEvents.slice(eventsBefore).some((e) => e.data?.reason === "chat" && e.data?.sessionID === "ses_root")).toBe(true)
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("cancelChat deletes a thinking message and a late-settling run appends no orphaned assistant reply", async () => {
+    const queueDir = makeTempDir()
+    let releaseGate: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => (releaseGate = resolve))
+    let markStarted: (() => void) | undefined
+    const started = new Promise<void>((resolve) => (markStarted = resolve))
+    const env = createMockContext({
+      queueDir,
+      sessions: { ses_root: { id: "ses_root", title: "Main" } },
+      onScratchPrompt: async () => {
+        markStarted?.()
+        await gate
+        return "Late reply that must not orphan."
+      },
+    })
+    const cleanup = await setupAttention(env.ctx)
+    try {
+      await env.tools.get("attention_post").execute(
+        { id: "cancel-item", title: "Cancel?", plainSummary: "Test.", options: ["Ok"] },
+        { sessionID: "ses_root", agent: "build" },
+      )
+      const sent = await env.rpcHandlers.sendChat!({ sessionID: "ses_root", itemID: "cancel-item", text: "Wait for it" }, {})
+      await started
+      // Read disk directly: a first snapshot would run reload recovery (thinking -> queued) first.
+      expect(readExternalChat(queueDir, "ses_root").some((m: any) => m.id === sent.messageID && m.kind === "you" && m.status === "thinking")).toBe(true)
+
+      const cancelled = await env.rpcHandlers.cancelChat!(
+        { sessionID: "ses_root", itemID: "cancel-item", messageID: sent.messageID },
+        {},
+      )
+      expect(cancelled.ok).toBe(true)
+      const afterCancel = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      expect(afterCancel.chat.some((m) => m.id === sent.messageID)).toBe(false)
+
+      releaseGate?.()
+      await Bun.sleep(60)
+      const settled = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      expect(settled.chat.filter((m) => m.itemID === "cancel-item")).toHaveLength(0)
+    } finally {
+      releaseGate?.()
+      await cleanup()
+    }
+  })
+
+  test("DiscussRunner settles promptly and cleans up when session.wait ignores AbortSignal", async () => {
+    const queueDir = makeTempDir()
+    const env = createMockContext({ queueDir, sessions: { ses_root: { id: "ses_root", title: "Main" } } })
+    const interrupted: string[] = []
+    env.ctx.session.wait = () => new Promise(() => {})
+    env.ctx.session.interrupt = async ({ sessionID }: { sessionID: string }) => {
+      interrupted.push(sessionID)
+      return { interrupted: true }
+    }
+    const runner = new DiscussRunner(env.ctx)
+    const result = await runner.run({
+      item: { id: "hang-wait", sessionID: "ses_root", rootSessionID: "ses_root", title: "T", plainSummary: "S", kind: "decision", urgency: "normal", options: ["Ok"], details: "", status: "open", createdAt: 0, updatedAt: 0 } as any,
+      ownerMessageID: "m1",
+      earlierThread: [],
+      siblingTitles: [],
+      message: "hello?",
+      modelSpec: { providerID: "anthropic", id: "claude-haiku-4-5" },
+      maxTurns: 5,
+      timeoutMs: 80,
+      onActivity: () => {},
+    })
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.aborted).toBe(false)
+      expect(result.reason.toLowerCase()).toContain("timed out")
+    }
+    expect(runner.activeSessions.size).toBe(0)
+    expect(interrupted).toContain("ses_scratch_1")
+    await Bun.sleep(10)
+    expect(env.removedSessions).toContain("ses_scratch_1")
+  })
+
+  test("DiscussRunner settles promptly and cleans up when session.create or session.prompt hangs", async () => {
+    for (const hangOn of ["create", "prompt"] as const) {
+      const queueDir = makeTempDir()
+      const env = createMockContext({ queueDir, sessions: { ses_root: { id: "ses_root", title: "Main" } } })
+      if (hangOn === "create") env.ctx.session.create = () => new Promise(() => {})
+      else env.ctx.session.prompt = () => new Promise(() => {})
+      const runner = new DiscussRunner(env.ctx)
+      const result = await runner.run({
+        item: { id: `hang-${hangOn}`, sessionID: "ses_root", rootSessionID: "ses_root", title: "T", plainSummary: "S", kind: "decision", urgency: "normal", options: ["Ok"], details: "", status: "open", createdAt: 0, updatedAt: 0 } as any,
+        ownerMessageID: "m1",
+        earlierThread: [],
+        siblingTitles: [],
+        message: "hello?",
+        modelSpec: { providerID: "anthropic", id: "claude-haiku-4-5" },
+        maxTurns: 5,
+        timeoutMs: 80,
+        onActivity: () => {},
+      })
+      expect(result.ok).toBe(false)
+      if (!result.ok) {
+        expect(result.aborted).toBe(false)
+        expect(result.reason.toLowerCase()).toContain("timed out")
+      }
+      expect(runner.activeSessions.size).toBe(0)
+      await Bun.sleep(10)
+      if (hangOn === "prompt") expect(env.removedSessions).toContain("ses_scratch_1")
+      else expect(env.removedSessions).toHaveLength(0)
+    }
+  })
+
+  test("runDiscussForOwner unexpected throw transitions thinking to failed", async () => {
+    const queueDir = makeTempDir()
+    let armed = false
+    const origGetItem = AttentionStore.prototype.getItem
+    const env = createMockContext({
+      queueDir,
+      sessions: { ses_root: { id: "ses_root", title: "Main" } },
+      onScratchPrompt: () => {
+        armed = true
+        return "A reply."
+      },
+    })
+    const cleanup = await setupAttention(env.ctx)
+    ;(AttentionStore.prototype as any).getItem = function (this: any, ...args: any[]) {
+      if (armed) {
+        armed = false
+        throw new Error("store exploded")
+      }
+      return (origGetItem as any).apply(this, args)
+    }
+    try {
+      await env.tools.get("attention_post").execute(
+        { id: "throw-item", title: "Throw?", plainSummary: "Test.", options: ["Ok"] },
+        { sessionID: "ses_root", agent: "build" },
+      )
+      // sendChat's own getItem runs before the scratch prompt arms the throw.
+      await env.rpcHandlers.sendChat!({ sessionID: "ses_root", itemID: "throw-item", text: "Explode after reply?" }, {})
+      await Bun.sleep(60)
+    } finally {
+      ;(AttentionStore.prototype as any).getItem = origGetItem
+    }
+    try {
+      const snap = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      const owner = snap.chat.find((m) => m.kind === "you" && m.itemID === "throw-item")
+      expect(owner?.kind === "you" && owner.status).toBe("failed")
+      expect(owner?.kind === "you" && owner.reason).toContain("DISCUSS failed: store exploded")
+      expect(snap.chat.some((m) => m.kind === "assistant" && m.itemID === "throw-item")).toBe(false)
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("rpc.snapshot sweeps orphaned thinking/queued after recovery but not fresh or legitimately queued entries", async () => {
+    const queueDir = makeTempDir()
+    let releaseGate: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => (releaseGate = resolve))
+    let markStarted: (() => void) | undefined
+    const started = new Promise<void>((resolve) => (markStarted = resolve))
+    let scratchCount = 0
+    const env = createMockContext({
+      queueDir,
+      sessions: { ses_root: { id: "ses_root", title: "Main" } },
+      onScratchPrompt: async () => {
+        scratchCount += 1
+        if (scratchCount === 1) {
+          markStarted?.()
+          await gate
+        }
+        return scratchCount === 1 ? "First reply." : "Second reply."
+      },
+    })
+    const cleanup = await setupAttention(env.ctx)
+    try {
+      await env.tools.get("attention_post").execute(
+        { id: "sweep-item", title: "Sweep?", plainSummary: "Test.", options: ["Ok"] },
+        { sessionID: "ses_root", agent: "build" },
+      )
+      // First snapshot runs recoveredRoots recovery for this root.
+      await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})
+
+      const now = Date.now()
+      writeExternalChat(queueDir, "ses_root", [
+        { id: "orphan_thinking", kind: "you", itemID: "sweep-item", text: "orphan thinking", at: now - 10_000, status: "thinking", since: now - 10_000 },
+        { id: "orphan_queued", kind: "you", itemID: "sweep-item", text: "orphan queued", at: now - 10_000, status: "queued", since: now - 10_000 },
+        { id: "fresh_thinking", kind: "you", itemID: "sweep-item", text: "fresh", at: now, status: "thinking", since: now },
+      ])
+
+      const snap = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      const byId = (id: string) =>
+        snap.chat.find(
+          (m): m is Extract<(typeof snap.chat)[number], { kind: "you" }> => m.id === id && m.kind === "you",
+        )
+      expect(byId("orphan_thinking")?.status).toBe("failed")
+      expect(byId("orphan_thinking")?.reason).toContain("DISCUSS stopped before replying")
+      expect(byId("orphan_queued")?.status).toBe("failed")
+      expect(byId("fresh_thinking")?.status).toBe("thinking")
+
+      // Legitimately queued 2nd message behind a gated 1st run must not be swept.
+      const first = await env.rpcHandlers.sendChat!({ sessionID: "ses_root", itemID: "sweep-item", text: "First question" }, {})
+      await started
+      const second = await env.rpcHandlers.sendChat!({ sessionID: "ses_root", itemID: "sweep-item", text: "Second question queued behind first" }, {})
+      await Bun.sleep(20)
+      // Age the queued row on disk past the grace window; queuedChat must still protect it.
+      const aged = readExternalChat(queueDir, "ses_root").map((m: any) =>
+        m.id === second.messageID ? { ...m, since: Date.now() - 10_000, at: Date.now() - 10_000 } : m,
+      )
+      writeExternalChat(queueDir, "ses_root", aged, Date.now() + 6_000)
+      const queuedSnap = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      const secondMsg = queuedSnap.chat.find((m) => m.id === second.messageID)
+      expect(secondMsg?.kind === "you" && secondMsg.status).toBe("queued")
+      expect(first.ok).toBe(true)
+      releaseGate?.()
+      await Bun.sleep(60)
+    } finally {
+      releaseGate?.()
+      await cleanup()
+    }
+  })
+
+  test("rpc.snapshot picks up external _chat.json writes from another location", async () => {
+    const queueDir = makeTempDir()
+    const env = createMockContext({ queueDir, sessions: { ses_root: { id: "ses_root", title: "Main" } } })
+    const cleanup = await setupAttention(env.ctx)
+    try {
+      await env.tools.get("attention_post").execute(
+        { id: "ext-item", title: "External?", plainSummary: "Test.", options: ["Ok"] },
+        { sessionID: "ses_root", agent: "build" },
+      )
+      await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})
+
+      const now = Date.now()
+      writeExternalChat(queueDir, "ses_root", [
+        { id: "ext_you_1", kind: "you", itemID: "ext-item", text: "Written elsewhere", at: now - 1_000, status: "answered" },
+        { id: "ext_asst_1", kind: "assistant", itemID: "ext-item", text: "Reply from elsewhere", at: now - 500, replyTo: "ext_you_1" },
+      ])
+
+      const snap = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      expect(snap.chat.some((m) => m.id === "ext_you_1" && m.kind === "you" && m.text === "Written elsewhere")).toBe(true)
+      expect(snap.chat.some((m) => m.id === "ext_asst_1" && m.kind === "assistant" && m.text === "Reply from elsewhere")).toBe(true)
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("sendChat before first snapshot is not clobbered or double-run by reload recovery", async () => {
+    const queueDir = makeTempDir()
+    let releaseGate: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => (releaseGate = resolve))
+    let markStarted: (() => void) | undefined
+    const started = new Promise<void>((resolve) => (markStarted = resolve))
+    const env = createMockContext({
+      queueDir,
+      sessions: { ses_root: { id: "ses_root", title: "Main" } },
+      onScratchPrompt: async () => {
+        markStarted?.()
+        await gate
+        return "Only reply."
+      },
+    })
+    const cleanup = await setupAttention(env.ctx)
+    try {
+      await env.tools.get("attention_post").execute(
+        { id: "early-item", title: "Early?", plainSummary: "Test.", options: ["Ok"] },
+        { sessionID: "ses_root", agent: "build" },
+      )
+      // sendChat BEFORE any snapshot: recoveredRoots is still empty for this root.
+      const sent = await env.rpcHandlers.sendChat!({ sessionID: "ses_root", itemID: "early-item", text: "First question" }, {})
+      await started
+      const snap = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      const owner = youById(snap.chat, sent.messageID)
+      expect(owner?.status).toBe("thinking")
+      expect(owner?.resent).toBeUndefined()
+      expect(env.createdSessions).toHaveLength(1)
+      releaseGate?.()
+      await Bun.sleep(60)
+      const settled = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      expect(youById(settled.chat, sent.messageID)?.status).toBe("answered")
+      expect(settled.chat.filter((m) => m.kind === "assistant" && m.itemID === "early-item")).toHaveLength(1)
+      expect(env.createdSessions).toHaveLength(1)
+    } finally {
+      releaseGate?.()
+      await cleanup()
+    }
+  })
+
+  test("cancelChat on a queued 2nd message deletes only it and does not abort the thinking 1st", async () => {
+    const queueDir = makeTempDir()
+    let releaseGate: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => (releaseGate = resolve))
+    let markStarted: (() => void) | undefined
+    const started = new Promise<void>((resolve) => (markStarted = resolve))
+    let scratchCount = 0
+    const env = createMockContext({
+      queueDir,
+      sessions: { ses_root: { id: "ses_root", title: "Main" } },
+      onScratchPrompt: async () => {
+        scratchCount += 1
+        if (scratchCount === 1) {
+          markStarted?.()
+          await gate
+          return "First reply."
+        }
+        return "Second reply must not happen."
+      },
+    })
+    const cleanup = await setupAttention(env.ctx)
+    try {
+      await env.tools.get("attention_post").execute(
+        { id: "cancel-q-item", title: "Cancel queued?", plainSummary: "Test.", options: ["Ok"] },
+        { sessionID: "ses_root", agent: "build" },
+      )
+      await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})
+      const first = await env.rpcHandlers.sendChat!({ sessionID: "ses_root", itemID: "cancel-q-item", text: "First question" }, {})
+      await started
+      const second = await env.rpcHandlers.sendChat!({ sessionID: "ses_root", itemID: "cancel-q-item", text: "Second question" }, {})
+      await Bun.sleep(20)
+      const cancelled = await env.rpcHandlers.cancelChat!(
+        { sessionID: "ses_root", itemID: "cancel-q-item", messageID: second.messageID },
+        {},
+      )
+      expect(cancelled.ok).toBe(true)
+      const onDisk = readExternalChat(queueDir, "ses_root")
+      expect(onDisk.some((m: any) => m.id === second.messageID)).toBe(false)
+      expect(onDisk.some((m: any) => m.id === first.messageID && m.kind === "you" && m.status === "thinking")).toBe(true)
+      releaseGate?.()
+      await Bun.sleep(80)
+      const settled = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      expect(youById(settled.chat, first.messageID)?.status).toBe("answered")
+      expect(youById(settled.chat, second.messageID)).toBeUndefined()
+      expect(settled.chat.some((m) => m.kind === "assistant" && m.replyTo === first.messageID)).toBe(true)
+      expect(settled.chat.some((m) => m.kind === "assistant" && m.replyTo === second.messageID)).toBe(false)
+    } finally {
+      releaseGate?.()
+      await cleanup()
+    }
+  })
+
+  test("retryChat on an old failed message is not falsely swept as past hard cap on next snapshot", async () => {
+    const queueDir = makeTempDir()
+    let releaseGate: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => (releaseGate = resolve))
+    let markStarted: (() => void) | undefined
+    const started = new Promise<void>((resolve) => (markStarted = resolve))
+    let scratchCount = 0
+    const env = createMockContext({
+      queueDir,
+      sessions: { ses_root: { id: "ses_root", title: "Main" } },
+      onScratchPrompt: async () => {
+        scratchCount += 1
+        if (scratchCount === 1) {
+          markStarted?.()
+          await gate
+          return "First reply."
+        }
+        return "Retried reply."
+      },
+    })
+    const cleanup = await setupAttention(env.ctx)
+    try {
+      await env.tools.get("attention_post").execute(
+        { id: "retry-item", title: "Retry?", plainSummary: "Test.", options: ["Ok"] },
+        { sessionID: "ses_root", agent: "build" },
+      )
+      await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})
+      const first = await env.rpcHandlers.sendChat!({ sessionID: "ses_root", itemID: "retry-item", text: "First question" }, {})
+      await started
+      // Old failed row (>200s old `at`; hard cap is timeoutMs 180s + 15s) written from another location.
+      const now = Date.now()
+      const withOld = [
+        ...readExternalChat(queueDir, "ses_root"),
+        { id: "old_failed", kind: "you", itemID: "retry-item", text: "Old question", at: now - 210_000, status: "failed", reason: "DISCUSS timed out after 180s. Press Retry." },
+      ]
+      writeExternalChat(queueDir, "ses_root", withOld)
+      const retried = await env.rpcHandlers.retryChat!({ sessionID: "ses_root", messageID: "old_failed" }, {})
+      expect(retried.ok).toBe(true)
+      await Bun.sleep(20)
+      // Retried row waits queued behind the gated first run; snapshot must not sweep it.
+      const snap = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      expect(youById(snap.chat, "old_failed")?.status).toBe("queued")
+      releaseGate?.()
+      await Bun.sleep(80)
+      const settled = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      expect(youById(settled.chat, first.messageID)?.status).toBe("answered")
+      expect(youById(settled.chat, "old_failed")?.status).toBe("answered")
+    } finally {
+      releaseGate?.()
+      await cleanup()
+    }
+  })
+
+  test("DiscussRunner removes a late-resolving session.create once and settles on hanging session.context", async () => {
+    for (const hangOn of ["late-create", "context"] as const) {
+      const queueDir = makeTempDir()
+      const env = createMockContext({ queueDir, sessions: { ses_root: { id: "ses_root", title: "Main" } } })
+      if (hangOn === "late-create") {
+        env.ctx.session.create = async () => {
+          await Bun.sleep(120)
+          return { id: "ses_scratch_1" }
+        }
+      } else {
+        const origContext = env.ctx.session.context
+        env.ctx.session.context = async ({ sessionID }: { sessionID: string }) =>
+          sessionID === "ses_scratch_1" ? new Promise(() => {}) : origContext({ sessionID })
+      }
+      const runner = new DiscussRunner(env.ctx)
+      const result = await runner.run({
+        item: { id: `hang-${hangOn}`, sessionID: "ses_root", rootSessionID: "ses_root", title: "T", plainSummary: "S", kind: "decision", urgency: "normal", options: ["Ok"], details: "", status: "open", createdAt: 0, updatedAt: 0 } as any,
+        ownerMessageID: "m1",
+        earlierThread: [],
+        siblingTitles: [],
+        message: "hello?",
+        modelSpec: { providerID: "anthropic", id: "claude-haiku-4-5" },
+        maxTurns: 5,
+        timeoutMs: 80,
+        onActivity: () => {},
+      })
+      expect(result.ok).toBe(false)
+      if (!result.ok) {
+        expect(result.aborted).toBe(false)
+        expect(result.reason.toLowerCase()).toContain("timed out")
+      }
+      expect(runner.activeSessions.size).toBe(0)
+      if (hangOn === "late-create") {
+        // The create only resolves after the deadline; it must be removed exactly once, never activated.
+        await Bun.sleep(200)
+        expect(env.removedSessions.filter((id) => id === "ses_scratch_1")).toHaveLength(1)
+        expect(runner.activeSessions.size).toBe(0)
+      } else {
+        await Bun.sleep(10)
+        expect(env.removedSessions).toContain("ses_scratch_1")
+        expect(runner.activeSessions.size).toBe(0)
+      }
+    }
+  })
+
+  test("deliverAnswer rollback does not clobber an external withdrawal written while prompt was in flight", async () => {
+    const queueDir = makeTempDir()
+    const env = createMockContext({ queueDir, sessions: { ses_root: { id: "ses_root", title: "Main" } } })
+    // While the delivery prompt is in flight, another location withdraws the item on disk.
+    env.ctx.session.prompt = async (input: MockPromptCall) => {
+      if (!input.sessionID.startsWith("ses_scratch_")) {
+        const itemPath = join(queueDir, "ses_root", "rollback-item.json")
+        const onDisk = JSON.parse(readFileSync(itemPath, "utf8"))
+        writeFileSync(
+          itemPath,
+          `${JSON.stringify({ ...onDisk, status: "withdrawn", withdrawnReason: "Withdrawn elsewhere", withdrawnAt: new Date().toISOString(), updatedAt: Date.now() + 5_000 }, null, 2)}\n`,
+        )
+        throw new Error("session unavailable")
+      }
+      return { id: "inbox_scratch" }
+    }
+    const cleanup = await setupAttention(env.ctx)
+    try {
+      await env.tools.get("attention_post").execute(
+        { id: "rollback-item", title: "Rollback?", plainSummary: "Test.", options: ["Yes"] },
+        { sessionID: "ses_root", agent: "build" },
+      )
+      const res = await env.rpcHandlers.answer!(
+        { sessionID: "ses_root", itemID: "rollback-item", answer: "Yes", typed: false },
+        {},
+      )
+      expect(res.ok).toBe(false)
+      const snap = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      expect(snap.open.map((i) => i.id)).toEqual([])
+      // listClosed only surfaces "answered" items; the withdrawal is verified on disk below.
+      expect(snap.closed.some((i) => i.id === "rollback-item")).toBe(false)
+      const onDisk = JSON.parse(readFileSync(join(queueDir, "ses_root", "rollback-item.json"), "utf8"))
+      expect(onDisk.status).toBe("withdrawn")
     } finally {
       await cleanup()
     }
