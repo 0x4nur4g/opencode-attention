@@ -438,4 +438,31 @@ describe("protocolText", () => {
   test("states when there are no pending open items", () => {
     expect(protocolText([])).toContain("Currently open items in this session: none.")
   })
+
+  test("paused protocolText routes to chat only, keeps open items and silent acks", () => {
+    const now = Date.now()
+    const pause = { until: now + 45 * 60000, pausedAt: now, durationMinutes: 45, reason: "on phone" }
+    const text = protocolText(
+      [makeItem({ id: "approve-release", kind: "approval", urgency: "blocking", title: "Approve the release" })],
+      [makeItem({ id: "silent-ack", kind: "ack", title: "Note", status: "answered", answer: "Acknowledge" })],
+      pause,
+    )
+    expect(text).toContain("ATTENTION QUEUE (PAUSED — CHAT ONLY):")
+    expect(text).toContain("~45m remaining")
+    expect(text).toContain(new Date(pause.until).toISOString())
+    expect(text).toContain("on phone")
+    expect(text).toContain("Do NOT call attention_post")
+    expect(text).toContain("directly in normal chat")
+    expect(text).toContain('attention_pause({ action: "resume" })')
+    expect(text).not.toContain("post it with `attention_post`")
+    expect(text).toContain("- [blocking/approval] approve-release: Approve the release")
+    expect(text).toContain("[attention:silent-ack] Acknowledge")
+  })
+
+  test("null pause keeps the normal protocolText instructions", () => {
+    const text = protocolText([], [], null)
+    expect(text).toContain("ATTENTION QUEUE:")
+    expect(text).not.toContain("PAUSED — CHAT ONLY")
+    expect(text).toContain("post it with `attention_post`")
+  })
 })

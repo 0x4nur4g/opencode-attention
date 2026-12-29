@@ -23,6 +23,7 @@ import type {
   ItemStatus,
   ItemUrgency,
   OtherSessionSummary,
+  PauseState,
   PendingClose,
   QueueItem,
   SessionSnapshot,
@@ -262,6 +263,26 @@ function parseArray<T>(value: unknown, parse: (entry: unknown) => T | undefined)
   return result
 }
 
+function parsePause(value: unknown): PauseState | null {
+  if (
+    !isRecord(value) ||
+    !isNumber(value.until) ||
+    !isNumber(value.pausedAt) ||
+    !isNumber(value.durationMinutes)
+  ) {
+    return null
+  }
+  return {
+    until: value.until,
+    pausedAt: value.pausedAt,
+    durationMinutes: value.durationMinutes,
+    ...(typeof value.reason === "string" ? { reason: value.reason } : {}),
+  }
+}
+
+const activePause = (snapshot: SessionSnapshot | undefined, now: number): PauseState | undefined =>
+  snapshot?.pause && snapshot.pause.until > now ? snapshot.pause : undefined
+
 function parseSnapshot(value: unknown): SessionSnapshot | undefined {
   if (!isRecord(value) || typeof value.sessionID !== "string") return undefined
   const liveActivity: Record<string, string> = {}
@@ -278,6 +299,7 @@ function parseSnapshot(value: unknown): SessionSnapshot | undefined {
     closed: parseArray(value.closed, parseQueueItem),
     chat: parseArray(value.chat, parseChatMessage),
     pendingClose,
+    pause: parsePause(value.pause),
     liveActivity,
     otherSessions: parseArray(value.otherSessions, parseOtherSession),
     ...(isNumber(value.staleOtherCount) ? { staleOtherCount: value.staleOtherCount } : {}),
@@ -363,6 +385,8 @@ export default Plugin.define({
       autoCaptured: "Auto-captured",
       subagent: "Subagent · {{name}}",
       snooze: "Snooze",
+      pausedBanner: "⏸ Paused · {{minutes}}m left",
+      resume: "Resume",
       explainSimply: "Explain simply",
       refresh: "Refresh",
       prev: "Prev",
@@ -574,6 +598,7 @@ export default Plugin.define({
           returnFocusOnEmpty &&
           prevOpen.length > 0 &&
           snapshot.open.length === 0 &&
+          !activePause(snapshot, Date.now()) &&
           isCurrentSession &&
           targetSession !== undefined
         ) {
@@ -633,6 +658,7 @@ export default Plugin.define({
         change.reason === "answered" ||
         change.reason === "withdrawn" ||
         change.reason === "snoozed" ||
+        change.reason === "pause" ||
         change.reason === "updated"
       for (const key of feeds.get(serverID)?.keys ?? []) {
         const connection = connections.get(key)
@@ -794,6 +820,7 @@ export default Plugin.define({
             !handledEmpty &&
             hadOpen &&
             (sessionStates[session.key]?.snapshot?.open.length ?? 0) === 0 &&
+            !activePause(sessionStates[session.key]?.snapshot, Date.now()) &&
             (ctx.sessions.current() === undefined || ctx.sessions.current()?.key === session.key)
           ) {
             finishEmptySession(session, input.panel.screen.composer)
@@ -861,6 +888,7 @@ export default Plugin.define({
             !handledEmpty &&
             hadOpen &&
             (sessionStates[session.key]?.snapshot?.open.length ?? 0) === 0 &&
+            !activePause(sessionStates[session.key]?.snapshot, Date.now()) &&
             (ctx.sessions.current() === undefined || ctx.sessions.current()?.key === session.key)
           ) {
             finishEmptySession(session, input.panel.screen.composer)
@@ -981,6 +1009,7 @@ export default Plugin.define({
             !handledEmpty &&
             hadOpen &&
             (sessionStates[session.key]?.snapshot?.open.length ?? 0) === 0 &&
+            !activePause(sessionStates[session.key]?.snapshot, Date.now()) &&
             (ctx.sessions.current() === undefined || ctx.sessions.current()?.key === session.key)
           ) {
             finishEmptySession(session, input.panel.screen.composer)
@@ -988,6 +1017,31 @@ export default Plugin.define({
         } catch (error) {
           ctx.toast.show({ title: ctx.t("unknownError"), description: errorMessage(error), variant: "error" })
         }
+      }
+
+      const pauseNow = (): PauseState | undefined => activePause(snapshot(), clock())
+
+      async function resumePause(): Promise<void> {
+        const session = input.panel.session
+        try {
+          const result = await session.server.client.rpc(AttentionRpc).pause(
+            { sessionID: session.id, action: "resume" },
+            sessionOpts(session),
+          )
+          if (!responseOk(result)) {
+            ctx.toast.show({
+              title: ctx.t("unknownError"),
+              description:
+                (isRecord(result) && typeof result.message === "string" ? result.message : undefined) ||
+                responseError(result) ||
+                ctx.t("unknownError"),
+              variant: "error",
+            })
+          }
+        } catch (error) {
+          ctx.toast.show({ title: ctx.t("unknownError"), description: errorMessage(error), variant: "error" })
+        }
+        void refresh(ensureConnection(session.server, session.id))
       }
 
       function renderMessage(message: ChatMessage, item: QueueItem) {
@@ -1509,6 +1563,21 @@ export default Plugin.define({
               </div>
             </Show>
           </header>
+
+          <Show when={pauseNow()}>
+            {(pause) => (
+              <div class="ny-pause-banner">
+                <span>
+                  {ctx.t("pausedBanner", {
+                    minutes: Math.max(0, Math.ceil((pause().until - clock()) / 60000)),
+                  })}
+                </span>
+                <ctx.ui.Button size="small" variant="neutral" onClick={() => void resumePause()}>
+                  {ctx.t("resume")}
+                </ctx.ui.Button>
+              </div>
+            )}
+          </Show>
 
           <Show when={state()?.error}>
             <div class="ny-error" role="alert">

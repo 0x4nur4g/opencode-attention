@@ -1918,4 +1918,380 @@ describe("opencode-attention server plugin", () => {
       await cleanup()
     }
   })
+
+  test("attention_pause: default 30, custom 90 with clipped reason, <30 clamps, <=0 errors, status, resume, rpc pause, auto-expiry", async () => {
+    const queueDir = makeTempDir()
+    const env = createMockContext({ queueDir, sessions: { ses_root: { id: "ses_root", title: "Main" } } })
+    const cleanup = await setupAttention(env.ctx)
+    try {
+      const pauseTool = env.tools.get("attention_pause")
+      expect(pauseTool).toBeDefined()
+      expect(pauseTool.description).toBe(
+        "Pause or resume the Attention queue globally across sessions (e.g. when the user is away from desktop or on phone UI where the Attention panel is not visible). Pausing routes all questions, decisions, approvals, actions, and acknowledgments to normal chat for at least 30 minutes (default 30), and can be stopped immediately at any time with action='resume'.",
+      )
+      const ctx = { sessionID: "ses_root", agent: "build" }
+
+      // status before any pause
+      const status0 = await pauseTool.execute({ action: "status" }, ctx)
+      expect(status0.content).toBe("Attention is active (not paused).")
+
+      // default 30
+      const before = Date.now()
+      const def = await pauseTool.execute({}, ctx)
+      expect(def.content).toContain("30 minutes")
+      expect(def.content).toContain("normal chat")
+      let snap = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      expect(snap.pause?.durationMinutes).toBe(30)
+      expect(snap.pause?.pausedAt).toBeGreaterThanOrEqual(before)
+      expect(snap.pause?.until).toBe(snap.pause!.pausedAt + 30 * 60000)
+      expect(env.rpcEvents.some((e) => e.data?.reason === "pause")).toBe(true)
+
+      // status while paused
+      const status1 = await pauseTool.execute({ action: "status" }, ctx)
+      expect(status1.content).toContain("~30m remaining")
+      expect(status1.content).toContain(new Date(snap.pause!.until).toISOString())
+
+      // custom 90, reason clipped to 200 chars
+      await pauseTool.execute({ action: "pause", minutes: 90, reason: "x".repeat(250) }, ctx)
+      snap = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      expect(snap.pause?.durationMinutes).toBe(90)
+      expect(snap.pause?.reason).toHaveLength(200)
+      const status2 = await pauseTool.execute({ action: "status" }, ctx)
+      expect(status2.content).toContain("reason:")
+      expect(status2.content).toContain("x".repeat(50))
+
+      // <30 clamps to 30
+      const clamped = await pauseTool.execute({ action: "pause", minutes: 5 }, ctx)
+      expect(clamped.content).toContain("Clamped to minimum 30 minutes")
+      snap = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      expect(snap.pause?.durationMinutes).toBe(30)
+      const untilBefore = snap.pause!.until
+
+      // <=0 / non-finite errors change nothing
+      for (const bad of [0, -5, Number.NaN, Number.POSITIVE_INFINITY]) {
+        const res = await pauseTool.execute({ action: "pause", minutes: bad }, ctx)
+        expect(res.content).toContain("Invalid minutes")
+      }
+      snap = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      expect(snap.pause?.until).toBe(untilBefore)
+
+      // rpc.pause unknown action errors, does not pause/resume
+      const unknown = await env.rpcHandlers.pause!({ sessionID: "ses_root", action: "bogus" }, {})
+      expect(unknown.ok).toBe(false)
+      expect(unknown.pause?.until).toBe(untilBefore)
+      expect(unknown.message).toContain("Unknown")
+
+      // rpc.pause resume
+      const resumed = await env.rpcHandlers.pause!({ sessionID: "ses_root", action: "resume" }, {})
+      expect(resumed).toEqual({
+        ok: true,
+        pause: null,
+        message: "Attention resumed. Decisions, approvals, actions, and acks can use the Attention panel again.",
+      })
+      snap = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      expect(snap.pause).toBeNull()
+
+      // resume when not paused
+      const resumeAgain = await pauseTool.execute({ action: "resume" }, ctx)
+      expect(resumeAgain.content).toBe("Attention was not paused (already active).")
+
+      // auto-expiry removes the file and snapshot reports no pause
+      await pauseTool.execute({ action: "pause", minutes: 30 }, ctx)
+      const expiredAt = Date.now() - 1000
+      writeFileSync(
+        join(queueDir, "_pause.json"),
+        JSON.stringify({ until: expiredAt, pausedAt: expiredAt - 60000, durationMinutes: 30 }),
+      )
+      snap = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      expect(snap.pause).toBeNull()
+      expect(existsSync(join(queueDir, "_pause.json"))).toBe(false)
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("attention_post while paused writes no item and emits no posted event; works after resume and after expiry", async () => {
+    const queueDir = makeTempDir()
+    const env = createMockContext({ queueDir, sessions: { ses_root: { id: "ses_root", title: "Main" } } })
+    const cleanup = await setupAttention(env.ctx)
+    try {
+      const ctx = { sessionID: "ses_root", agent: "build" }
+      await env.tools.get("attention_pause").execute({ action: "pause", minutes: 30, reason: "away" }, ctx)
+      const eventsBefore = env.rpcEvents.length
+      const blocked = await env.tools.get("attention_post").execute(
+        { id: "blocked-item", title: "Blocked?", plainSummary: "While paused.", options: ["Yes"] },
+        ctx,
+      )
+      expect(blocked.content).toContain("Attention is PAUSED")
+      expect(blocked.content).toContain("Do NOT use attention_post")
+      expect(blocked.content).toContain("directly in normal chat")
+      expect(blocked.content).toContain("away")
+      expect(existsSync(join(queueDir, "ses_root", "blocked-item.json"))).toBe(false)
+      expect(env.rpcEvents.slice(eventsBefore).some((e) => e.data?.reason === "posted")).toBe(false)
+      let snap = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      expect(snap.open).toHaveLength(0)
+
+      // works again after resume
+      await env.tools.get("attention_pause").execute({ action: "resume" }, ctx)
+      const ok1 = await env.tools.get("attention_post").execute(
+        { id: "after-resume", title: "After resume?", plainSummary: "Works.", options: ["Yes"] },
+        ctx,
+      )
+      expect(ok1.content).toContain("Posted to Attention panel")
+      snap = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      expect(snap.open.map((i) => i.id)).toEqual(["after-resume"])
+
+      // blocked again, then works after expiry
+      await env.tools.get("attention_pause").execute({ action: "pause", minutes: 30 }, ctx)
+      const blocked2 = await env.tools.get("attention_post").execute(
+        { id: "blocked-2", title: "Blocked 2?", plainSummary: "Paused.", options: ["Yes"] },
+        ctx,
+      )
+      expect(blocked2.content).toContain("Attention is PAUSED")
+      const expiredAt = Date.now() - 1000
+      writeFileSync(
+        join(queueDir, "_pause.json"),
+        JSON.stringify({ until: expiredAt, pausedAt: expiredAt - 60000, durationMinutes: 30 }),
+      )
+      const ok2 = await env.tools.get("attention_post").execute(
+        { id: "after-expiry", title: "After expiry?", plainSummary: "Works.", options: ["Yes"] },
+        ctx,
+      )
+      expect(ok2.content).toContain("Posted to Attention panel")
+      snap = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      expect(snap.open.map((i) => i.id)).toContain("after-expiry")
+      expect(snap.pause ?? null).toBeNull()
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("context hook switches to PAUSED text and back after resume and expiry, keeping pre-existing open items", async () => {
+    const queueDir = makeTempDir()
+    const env = createMockContext({ queueDir, sessions: { ses_root: { id: "ses_root", title: "Main" } } })
+    const cleanup = await setupAttention(env.ctx)
+    try {
+      const ctx = { sessionID: "ses_root", agent: "build" }
+      const runContext = async (): Promise<string> => {
+        const event: any = { sessionID: "ses_root", system: [], tools: {} }
+        for (const fn of env.hooks["session.context"] ?? []) await fn(event)
+        return event.system.map((s: any) => s.text).join("\n")
+      }
+      await env.tools.get("attention_post").execute(
+        { id: "pre-existing", title: "Pre-existing question?", plainSummary: "Posted before pause.", options: ["A", "B"] },
+        ctx,
+      )
+      let text = await runContext()
+      expect(text).toContain("ATTENTION QUEUE:")
+      expect(text).toContain("post it with `attention_post`")
+      expect(text).not.toContain("PAUSED — CHAT ONLY")
+
+      await env.tools.get("attention_pause").execute({ action: "pause", minutes: 60, reason: "phone only" }, ctx)
+      text = await runContext()
+      expect(text).toContain("ATTENTION QUEUE (PAUSED — CHAT ONLY):")
+      expect(text).toContain("phone only")
+      expect(text).toContain("Do NOT call attention_post")
+      expect(text).toContain("directly in normal chat")
+      expect(text).toContain('attention_pause({ action: "resume" })')
+      expect(text).not.toContain("post it with `attention_post`")
+      expect(text).toContain("- [normal/decision] pre-existing: Pre-existing question?")
+
+      await env.tools.get("attention_pause").execute({ action: "resume" }, ctx)
+      text = await runContext()
+      expect(text).toContain("ATTENTION QUEUE:")
+      expect(text).not.toContain("PAUSED — CHAT ONLY")
+      expect(text).toContain("post it with `attention_post`")
+
+      // expiry also restores normal text
+      await env.tools.get("attention_pause").execute({ action: "pause", minutes: 30 }, ctx)
+      const expiredAt = Date.now() - 1000
+      writeFileSync(
+        join(queueDir, "_pause.json"),
+        JSON.stringify({ until: expiredAt, pausedAt: expiredAt - 60000, durationMinutes: 30 }),
+      )
+      text = await runContext()
+      expect(text).not.toContain("PAUSED — CHAT ONLY")
+      expect(text).toContain("post it with `attention_post`")
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("experimental.idle while paused: no LLM call with no open items; withdraws pre-existing but captures nothing new", async () => {
+    const queueDir = makeTempDir()
+    let genCalls = 0
+    const env = createMockContext({
+      queueDir,
+      idleCatcherEnabled: true,
+      sessions: { ses_root: { id: "ses_root", title: "Main" } },
+      sessionContexts: {
+        ses_root: [
+          {
+            id: "msg_paused_1",
+            type: "assistant",
+            content: [{ type: "text", text: "I finished the work. However, should I drop the legacy table or keep it as a backup for a week before deciding?" }],
+          },
+        ],
+      },
+      catcherOutput: JSON.stringify({
+        withdraw: [{ id: "old-item", reason: "Resolved in chat" }],
+        capture: {
+          kind: "decision",
+          id: "should-not-capture",
+          title: "Should not capture while paused",
+          plainSummary: "Suppressed while paused.",
+          options: ["Yes"],
+        },
+      }),
+    })
+    const origGenerate = env.ctx.experimental.generate.text
+    env.ctx.experimental.generate.text = async (...args: any[]) => {
+      genCalls += 1
+      return origGenerate(...args)
+    }
+    const cleanup = await setupAttention(env.ctx)
+    try {
+      const ctx = { sessionID: "ses_root", agent: "build" }
+      const idleHook = env.hooks["session.experimental.idle"]![0]!
+
+      await env.tools.get("attention_pause").execute({ action: "pause", minutes: 30 }, ctx)
+      await idleHook({ sessionID: "ses_root", background: [] })
+      expect(genCalls).toBe(0)
+      let snap = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      expect(snap.open).toHaveLength(0)
+
+      // Pre-existing open item: idle may still withdraw it, but must capture nothing new.
+      await env.tools.get("attention_pause").execute({ action: "resume" }, ctx)
+      await env.tools.get("attention_post").execute(
+        { id: "old-item", title: "Old question?", plainSummary: "Resolved later in chat.", options: ["A", "B"] },
+        ctx,
+      )
+      // Flush posted-in-turn tracking for the earlier turn.
+      env.sessionContexts.ses_root = []
+      await idleHook({ sessionID: "ses_root", background: [] })
+      expect(genCalls).toBe(0)
+      await env.tools.get("attention_pause").execute({ action: "pause", minutes: 30 }, ctx)
+      env.sessionContexts.ses_root = [
+        { id: "msg_u_paused", type: "user", text: "Use A for the old question." },
+        {
+          id: "msg_paused_2",
+          type: "assistant",
+          content: [{ type: "text", text: "Using A as requested. Also, should I do the new thing or keep the old thing?" }],
+        },
+      ]
+      await idleHook({ sessionID: "ses_root", background: [] })
+      expect(genCalls).toBe(1)
+      snap = (await env.rpcHandlers.snapshot!({ sessionID: "ses_root" }, {})) as SessionSnapshot
+      expect(snap.open).toHaveLength(0)
+      expect(JSON.parse(readFileSync(join(queueDir, "ses_root", "old-item.json"), "utf8")).status).toBe("withdrawn")
+      expect(existsSync(join(queueDir, "ses_root", "should-not-capture.json"))).toBe(false)
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("pause is global across workspaces: pause in workspace-a blocks workspace-b, resume in b unblocks a", async () => {
+    const queueDir = makeTempDir()
+    const wsRoot = makeTempDir()
+    const workspaceA = join(wsRoot, "workspace-a")
+    const workspaceB = join(wsRoot, "workspace-b")
+    mkdirSync(workspaceA, { recursive: true })
+    mkdirSync(workspaceB, { recursive: true })
+
+    const envA = createMockContext({
+      queueDir,
+      idleCatcherEnabled: true,
+      sessions: { ses_a: { id: "ses_a", title: "Session A" } },
+    })
+    envA.ctx.location.directory = workspaceA
+    envA.ctx.location.project = { id: "proj_a", directory: workspaceA, canonical: workspaceA }
+
+    let genCallsB = 0
+    const envB = createMockContext({
+      queueDir,
+      idleCatcherEnabled: true,
+      sessions: { ses_b: { id: "ses_b", title: "Session B" } },
+      sessionContexts: {
+        ses_b: [
+          {
+            id: "msg_b_1",
+            type: "assistant",
+            content: [{ type: "text", text: "Work is done. However, before I deploy, should I use the blue environment or stay on green for this release?" }],
+          },
+        ],
+      },
+      catcherOutput: JSON.stringify({
+        needsAttention: true,
+        kind: "decision",
+        id: "b-capture",
+        title: "Blue or green?",
+        plainSummary: "Pick an environment.",
+        options: ["Blue", "Green"],
+      }),
+    })
+    envB.ctx.location.directory = workspaceB
+    envB.ctx.location.project = { id: "proj_b", directory: workspaceB, canonical: workspaceB }
+    const origGenerateB = envB.ctx.experimental.generate.text
+    envB.ctx.experimental.generate.text = async (...args: any[]) => {
+      genCallsB += 1
+      return origGenerateB(...args)
+    }
+
+    const cleanupA = await setupAttention(envA.ctx)
+    const cleanupB = await setupAttention(envB.ctx)
+    try {
+      const ctxA = { sessionID: "ses_a", agent: "build" }
+      const ctxB = { sessionID: "ses_b", agent: "build" }
+
+      await envA.tools.get("attention_pause").execute({ action: "pause", minutes: 45, reason: "away from desk" }, ctxA)
+
+      // b blocks attention_post immediately
+      const blocked = await envB.tools.get("attention_post").execute(
+        { id: "b-item", title: "B question?", plainSummary: "From workspace b.", options: ["Yes"] },
+        ctxB,
+      )
+      expect(blocked.content).toContain("Attention is PAUSED")
+      expect(blocked.content).not.toContain("Posted to Attention panel")
+      let snapB = (await envB.rpcHandlers.snapshot!({ sessionID: "ses_b" }, {})) as SessionSnapshot
+      expect(snapB.open).toHaveLength(0)
+      expect(snapB.pause?.durationMinutes).toBe(45)
+
+      // b emits PAUSED context text
+      const eventB: any = { sessionID: "ses_b", system: [], tools: {} }
+      for (const fn of envB.hooks["session.context"] ?? []) await fn(eventB)
+      const textB = eventB.system.map((s: any) => s.text).join("\n")
+      expect(textB).toContain("ATTENTION QUEUE (PAUSED — CHAT ONLY):")
+      expect(textB).toContain("away from desk")
+      expect(textB).not.toContain("post it with `attention_post`")
+
+      // b skips idle capture with zero LLM calls
+      await envB.hooks["session.experimental.idle"]![0]!({ sessionID: "ses_b", background: [] })
+      expect(genCallsB).toBe(0)
+      snapB = (await envB.rpcHandlers.snapshot!({ sessionID: "ses_b" }, {})) as SessionSnapshot
+      expect(snapB.open).toHaveLength(0)
+
+      // resume in b via rpc.pause
+      const resumed = await envB.rpcHandlers.pause!({ sessionID: "ses_b", action: "resume" }, {})
+      expect(resumed.ok).toBe(true)
+      expect(resumed.pause).toBeNull()
+
+      // a immediately accepts attention_post and has normal context text
+      const posted = await envA.tools.get("attention_post").execute(
+        { id: "a-item", title: "A question?", plainSummary: "From workspace a.", options: ["Yes"] },
+        ctxA,
+      )
+      expect(posted.content).toContain("Posted to Attention panel")
+      const snapA = (await envA.rpcHandlers.snapshot!({ sessionID: "ses_a" }, {})) as SessionSnapshot
+      expect(snapA.open.map((i) => i.id)).toEqual(["a-item"])
+      expect(snapA.pause ?? null).toBeNull()
+      const eventA: any = { sessionID: "ses_a", system: [], tools: {} }
+      for (const fn of envA.hooks["session.context"] ?? []) await fn(eventA)
+      const textA = eventA.system.map((s: any) => s.text).join("\n")
+      expect(textA).toContain("ATTENTION QUEUE:")
+      expect(textA).not.toContain("PAUSED — CHAT ONLY")
+    } finally {
+      await cleanupB()
+      await cleanupA()
+    }
+  })
 })

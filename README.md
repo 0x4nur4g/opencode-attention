@@ -22,6 +22,14 @@ In long or autonomous sessions, routine tool output buries the 5% of things that
 - **Fast triage ergonomics:** Focus view (`1`–`9`, `a`, `t`, `e`, `s` snooze, `d` details, `Shift+D` / `[Dismiss]` to silently dismiss any stale/obsolete item without messaging the main session, `c` chat) + Inbox view (`i`) with urgency groups, `Batch-Ack` (`Shift+A`) for safe FYIs, auto-advance to next open item, and closed-item history; the panel auto-closes when the last open item is cleared (configurable via `autoCloseWhenEmpty`).
 - **Durable audit log & redaction:** Every answer and rollback is appended to `<queueDir>/answers-log.jsonl` (`0600`) with credential tokens redacted from persisted logs while still delivering pasted tokens to the live session.
 
+## Attention Pause
+
+The Attention queue can be paused globally (all sessions and workspaces) for at least 30 minutes — for example when away or on a phone. While paused, everything goes to normal chat instead of the Attention queue; already-open items stay queued. The pause can be stopped at any time and expires automatically.
+
+- Tool `attention_pause`: `action` is `pause`, `resume`, or `status`; `minutes` defaults to 30 (minimum 30, maximum 1440); an optional `reason` records why the queue was paused.
+- TUI slash commands: `/attention-pause` pauses for 30 minutes; `/attention-resume` resumes immediately.
+- The TUI panel and footer badge (and the GUI panel) show `⏸ Paused` with the remaining time and a Resume control while a pause is active.
+
 ## Install
 
 Add to `~/.config/opencode/opencode.json` (or `.opencode/opencode.json`):

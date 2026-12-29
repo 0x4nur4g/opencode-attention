@@ -1,5 +1,5 @@
 import { Plugin } from "@opencode/plugin"
-import type { AttentionOptions, ChatMessage, PendingClose, QueueItem, ResolvedOptions, SessionSnapshot } from "./types.js"
+import type { AttentionOptions, ChatMessage, PauseState, PendingClose, QueueItem, ResolvedOptions, SessionSnapshot } from "./types.js"
 import { parseModelSpec } from "./types.js"
 import {
   applyItemUpdate,
@@ -106,6 +106,72 @@ export async function setupAttention(ctx: ServerContext) {
       await rpcReg.events.emit("changed", payload)
     } catch {
       // ignore if unloading
+    }
+  }
+
+  const pausedMessage = (pause: PauseState, now = Date.now()): string => {
+    const remaining = Math.max(1, Math.ceil((pause.until - now) / 60000))
+    return `Attention is PAUSED (~${remaining}m remaining, until ${new Date(pause.until).toISOString()}${pause.reason ? `; reason: ${pause.reason}` : ""}). The user is away or on phone UI and cannot see the Attention panel. Do NOT use attention_post — present this decision, approval, action, or acknowledgment directly in normal chat with clear options so the user can reply there. (If the user asks to stop the pause, call attention_pause with action='resume'.)`
+  }
+
+  async function runPauseAction(
+    rootID: string,
+    raw: { action?: unknown; minutes?: unknown; reason?: unknown },
+  ): Promise<{ ok: boolean; pause: PauseState | null; message: string }> {
+    const now = Date.now()
+    const action = raw.action === undefined ? "pause" : raw.action
+    if (action !== "pause" && action !== "resume" && action !== "status") {
+      return {
+        ok: false,
+        pause: store.getActivePause(now),
+        message: `Unknown attention_pause action "${String(action)}". Use "pause", "resume", or "status". Nothing changed.`,
+      }
+    }
+    if (action === "status") {
+      const pause = store.getActivePause(now)
+      if (!pause) return { ok: true, pause: null, message: "Attention is active (not paused)." }
+      const remaining = Math.max(1, Math.ceil((pause.until - now) / 60000))
+      return {
+        ok: true,
+        pause,
+        message: `Attention is PAUSED (~${remaining}m remaining, until ${new Date(pause.until).toISOString()}${pause.reason ? `; reason: ${pause.reason}` : ""}).`,
+      }
+    }
+    if (action === "resume") {
+      const wasPaused = store.clearPause()
+      await emitChanged({ sessionID: rootID, reason: "pause" })
+      return {
+        ok: true,
+        pause: null,
+        message: wasPaused
+          ? "Attention resumed. Decisions, approvals, actions, and acks can use the Attention panel again."
+          : "Attention was not paused (already active).",
+      }
+    }
+    const minutes = raw.minutes
+    if (minutes !== undefined && (typeof minutes !== "number" || !Number.isFinite(minutes) || minutes <= 0)) {
+      return {
+        ok: false,
+        pause: store.getActivePause(now),
+        message: `Invalid minutes value "${String(minutes)}": must be a positive number (default 30, minimum 30, max 1440). Nothing changed.`,
+      }
+    }
+    const effective = Math.min(1440, Math.max(30, Math.round(minutes ?? 30)))
+    const reason =
+      typeof raw.reason === "string" && raw.reason.trim() ? raw.reason.trim().slice(0, 200) : undefined
+    const pause: PauseState = {
+      until: now + effective * 60000,
+      pausedAt: now,
+      durationMinutes: effective,
+      ...(reason ? { reason } : {}),
+    }
+    store.setPause(pause)
+    await emitChanged({ sessionID: rootID, reason: "pause" })
+    const clamped = minutes !== undefined && minutes < 30 ? " Clamped to minimum 30 minutes." : ""
+    return {
+      ok: true,
+      pause,
+      message: `Attention paused for ${effective} minutes (until ${new Date(pause.until).toISOString()}).${clamped} All decisions, approvals, actions, and acknowledgments go to normal chat until resumed or expired. Call attention_pause with action='resume' to stop the pause immediately.`,
     }
   }
 
@@ -609,6 +675,7 @@ export async function setupAttention(ctx: ServerContext) {
         liveActivity: liveActivityByRoot.get(rootID) ?? {},
         otherSessions: activeSessions,
         staleOtherCount,
+        pause: store.getActivePause(now),
         now,
       }
       // Guarantee strict JSON-only output (no own keys with `undefined` values) for OpenCode's RPC validator
@@ -774,6 +841,17 @@ export async function setupAttention(ctx: ServerContext) {
       return { ok: true }
     },
 
+    pause: async (rawInput) => {
+      const input = rawInput as { sessionID: string; action?: unknown; minutes?: unknown; reason?: unknown }
+      const { rootID } = await resolveRootSession(input.sessionID)
+      const result = await runPauseAction(rootID, {
+        action: input.action,
+        minutes: input.minutes,
+        reason: input.reason,
+      })
+      return { ok: result.ok, pause: result.pause, message: result.message }
+    },
+
     undoClose: async (rawInput) => {
       const { sessionID } = rawInput as { sessionID: string }
       const { rootID } = await resolveRootSession(sessionID)
@@ -830,6 +908,8 @@ export async function setupAttention(ctx: ServerContext) {
         additionalProperties: false,
       },
       execute: async (raw, toolCtx) => {
+        const activePause = store.getActivePause(Date.now())
+        if (activePause) return { content: pausedMessage(activePause) }
         const input = raw as Record<string, unknown>
         const { rootID, isChild, agent } = await resolveRootSession(toolCtx.sessionID)
         const existing = store.getItem(rootID, String(input.id ?? "").trim())
@@ -877,6 +957,28 @@ export async function setupAttention(ctx: ServerContext) {
         return {
           content: `Posted to Attention panel: [${validated.item.urgency}/${validated.item.kind}] ${validated.item.id} — "${validated.item.title}". Continue with any work that does not depend on this answer.`,
         }
+      },
+    })
+
+    editor.add({
+      name: "pause",
+      description:
+        "Pause or resume the Attention queue globally across sessions (e.g. when the user is away from desktop or on phone UI where the Attention panel is not visible). Pausing routes all questions, decisions, approvals, actions, and acknowledgments to normal chat for at least 30 minutes (default 30), and can be stopped immediately at any time with action='resume'.",
+      options: { namespace: "attention", codemode: false },
+      input: {
+        type: "object",
+        properties: {
+          action: { type: "string", enum: ["pause", "resume", "status"], description: "pause (default), resume, or status." },
+          minutes: { type: "number", description: "Duration in minutes (default 30, minimum 30, max 1440). Only used when action='pause'." },
+          reason: { type: "string", description: "Optional short reason for pausing." },
+        },
+        additionalProperties: false,
+      },
+      execute: async (raw, toolCtx) => {
+        const input = (raw ?? {}) as { action?: unknown; minutes?: unknown; reason?: unknown }
+        const { rootID } = await resolveRootSession(toolCtx.sessionID)
+        const result = await runPauseAction(rootID, input)
+        return { content: result.message }
       },
     })
 
@@ -1011,7 +1113,7 @@ export async function setupAttention(ctx: ServerContext) {
       .listClosed(rootID)
       .filter((i) => i.silentAck === true)
       .slice(0, 10)
-    event.system.push({ type: "text", text: protocolText(open, silentAcks) })
+    event.system.push({ type: "text", text: protocolText(open, silentAcks, store.getActivePause(Date.now())) })
   })
 
   // ── 4. Read-Only Enforcement Hooks for DISCUSS Scratch Sessions ────────────
@@ -1084,8 +1186,10 @@ export async function setupAttention(ctx: ServerContext) {
     const { rootID, isChild } = await resolveRootSession(event.sessionID)
     if (isChild) return
 
-    const allowNewCapture = !newlyPostedIds || newlyPostedIds.size === 0
+    const pause = store.getActivePause(Date.now())
+    const allowNewCapture = (!newlyPostedIds || newlyPostedIds.size === 0) && !pause
     const openItems = store.listOpen(rootID).filter((i) => !newlyPostedIds?.has(i.id))
+    if (pause && openItems.length === 0) return
     if (!allowNewCapture && openItems.length === 0) return
 
     try {

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { AttentionStore } from "../src/store.js"
 import type { ChatMessage, QueueItem } from "../src/types.js"
@@ -232,6 +232,62 @@ describe("AttentionStore cross-location freshness", () => {
 
     expect(statSync(join(dir, "ses_root", "item-1.json")).mode & 0o777).toBe(0o600)
     expect(statSync(join(dir, "_titles.json")).mode & 0o777).toBe(0o600)
+  })
+
+  test("pause: setPause writes 0o600, getActivePause returns it, expiry removes _pause.json", () => {
+    const dir = makeTempDir()
+    const store = new AttentionStore(dir)
+    const now = Date.now()
+    const pause = { until: now + 30 * 60000, pausedAt: now, durationMinutes: 30, reason: "away" }
+    store.setPause(pause)
+    expect(statSync(join(dir, "_pause.json")).mode & 0o777).toBe(0o600)
+    expect(store.getActivePause(now)).toEqual(pause)
+    expect(store.getActivePause(pause.until)).toBeNull()
+    expect(existsSync(join(dir, "_pause.json"))).toBe(false)
+  })
+
+  test("pause: clearPause removes file and reports whether a pause was active", () => {
+    const dir = makeTempDir()
+    const store = new AttentionStore(dir)
+    const now = Date.now()
+    expect(store.clearPause()).toBe(false)
+    store.setPause({ until: now + 60000, pausedAt: now, durationMinutes: 30 })
+    expect(store.clearPause()).toBe(true)
+    expect(existsSync(join(dir, "_pause.json"))).toBe(false)
+    expect(store.getActivePause()).toBeNull()
+    expect(store.clearPause()).toBe(false)
+    // Expired pause is not active.
+    store.setPause({ until: now - 1, pausedAt: now - 60000, durationMinutes: 30 })
+    expect(store.clearPause()).toBe(false)
+    expect(existsSync(join(dir, "_pause.json"))).toBe(false)
+  })
+
+  test("pause: malformed file or non-finite until means not paused and never throws", () => {
+    const dir = makeTempDir()
+    const store = new AttentionStore(dir)
+    writeFileSync(join(dir, "_pause.json"), "{ partial")
+    expect(store.getActivePause()).toBeNull()
+    writeFileSync(join(dir, "_pause.json"), JSON.stringify({ until: "soon", pausedAt: 1, durationMinutes: 30 }))
+    expect(store.getActivePause()).toBeNull()
+    writeFileSync(join(dir, "_pause.json"), JSON.stringify({ until: null, pausedAt: 1, durationMinutes: 30 }))
+    expect(() => store.getActivePause()).not.toThrow()
+    expect(store.getActivePause()).toBeNull()
+  })
+
+  test("pause: two instances sharing dataDir see pause and resume immediately", () => {
+    const dir = makeTempDir()
+    const a = new AttentionStore(dir)
+    const b = new AttentionStore(dir)
+    const now = Date.now()
+    const pause = { until: now + 90 * 60000, pausedAt: now, durationMinutes: 90 }
+    a.setPause(pause)
+    expect(b.getActivePause(now)).toEqual(pause)
+    expect(b.clearPause()).toBe(true)
+    expect(a.getActivePause(now)).toBeNull()
+    a.setPause(pause)
+    expect(b.getActivePause(now)).toEqual(pause)
+    expect(a.clearPause()).toBe(true)
+    expect(b.getActivePause(now)).toBeNull()
   })
 
   test("recoverChatOnReload leaves skipIDs untouched while recovering non-skipped stale rows", () => {

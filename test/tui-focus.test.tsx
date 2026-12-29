@@ -5,7 +5,7 @@ import type { InputRenderable } from "@opentui/core"
 import { Show, createSignal, getOwner, onCleanup } from "solid-js"
 import { subscribeChanged } from "../src/rpc.js"
 import tuiPlugin from "../src/tui.js"
-import type { ChatMessage, OtherSessionSummary, PendingClose, QueueItem } from "../src/types.js"
+import type { ChatMessage, OtherSessionSummary, PauseState, PendingClose, QueueItem } from "../src/types.js"
 
 const themeColor = "#ffffff"
 const mockTheme: any = {
@@ -63,6 +63,7 @@ interface HarnessOptions {
   useSubscribe?: boolean
   panelSessionID?: string
   routedSessionID?: string
+  pause?: PauseState | null
 }
 
 async function mountHarness(opts: HarnessOptions) {
@@ -72,6 +73,8 @@ async function mountHarness(opts: HarnessOptions) {
   let staleOtherCount = opts.staleOtherCount ?? 0
   const clearStaleCalls: Array<{ sessionID: string; maxAgeMs?: number }> = []
   let chatMessages: ChatMessage[] = [...(opts.chat ?? [])]
+  let currentPause: PauseState | null = opts.pause ?? null
+  const pauseCalls: Array<{ sessionID: string; action: string; minutes?: number; reason?: string }> = []
   const snapshotSessionIDs: string[] = []
   const dataHandlers = new Map<string, (ev: any) => void>()
   let subscribeCalls = 0
@@ -158,6 +161,7 @@ async function mountHarness(opts: HarnessOptions) {
               closed: closedItems,
               chat: chatMessages,
               pendingClose: opts.pendingClose ?? null,
+              pause: currentPause,
               liveActivity: {},
               otherSessions,
               staleOtherCount,
@@ -184,6 +188,20 @@ async function mountHarness(opts: HarnessOptions) {
             openItems = openItems.filter((i) => !(i.kind === "ack" && i.reversible !== false))
             for (const a of acks) closedItems.unshift({ ...a, status: "answered", answer: "Acknowledge", silentAck: true })
             return { acked: acks.length, errors: [] }
+          },
+          pause: async (args: { sessionID: string; action: string; minutes?: number; reason?: string }) => {
+            pauseCalls.push(args)
+            if (args.action === "resume") {
+              currentPause = null
+              return { ok: true, pause: null, message: "Attention resumed." }
+            }
+            if (args.action === "pause") {
+              const minutes = args.minutes ?? 30
+              const now = Date.now()
+              currentPause = { until: now + minutes * 60000, pausedAt: now, durationMinutes: minutes }
+              return { ok: true, pause: currentPause, message: "Attention paused." }
+            }
+            return { ok: true, pause: currentPause, message: currentPause ? "Paused." : "Not paused." }
           },
           dismiss: async ({ itemID }: { itemID: string }) => {
             dismissCalls.push({ sessionID: "s1", itemID })
@@ -386,6 +404,10 @@ async function mountHarness(opts: HarnessOptions) {
     setPresentation,
     dispatched,
     clearStaleCalls,
+    pauseCalls,
+    setPause(next: PauseState | null) {
+      currentPause = next
+    },
     answerCalls,
     dismissCalls,
     sendChatCalls,
@@ -1828,6 +1850,156 @@ describe("TUI attention focus return", () => {
       h.dispose()
     }
   }, 20000)
+
+  const pausedFor30 = (): PauseState => {
+    const now = Date.now()
+    return { until: now + 30 * 60000, pausedAt: now, durationMinutes: 30 }
+  }
+
+  test("paused banner renders with remaining time", async () => {
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "pause-banner", title: "Paused panel item" })],
+      pause: pausedFor30(),
+    })
+    try {
+      const frame = h.tr.captureCharFrame()
+      expect(frame).toContain("⏸ Paused · 30m left")
+      expect(frame).toContain("[Resume]")
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("clicking [Resume] calls rpc.pause with action resume and clears the banner", async () => {
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "pause-resume", title: "Resume panel item" })],
+      pause: pausedFor30(),
+    })
+    try {
+      await h.clickText("[Resume]")
+      await Bun.sleep(60)
+      await h.tr.renderOnce()
+      expect(h.pauseCalls).toEqual([{ sessionID: "s1", action: "resume" }])
+      expect(h.tr.captureCharFrame()).not.toContain("Paused ·")
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("footer badge shows paused status with an empty queue and opens the panel when clicked", async () => {
+    const h = await mountHarness({
+      initialOpen: [],
+      panelOpen: false,
+      mountFooter: true,
+      pause: pausedFor30(),
+    })
+    try {
+      let frame = h.tr.captureCharFrame()
+      expect(frame).toContain("⏸ Attention paused (30m)")
+
+      const lines = frame.split("\n")
+      const badgeRow = lines.findIndex((line) => line.includes("Attention paused"))
+      expect(badgeRow).toBeGreaterThanOrEqual(0)
+      const badgeColumn = lines[badgeRow]!.indexOf("⏸") + 1
+      await h.tr.mockMouse.click(badgeColumn, badgeRow)
+      await Bun.sleep(60)
+      await h.tr.renderOnce()
+
+      expect(h.panelOpen).toBe(true)
+      frame = h.tr.captureCharFrame()
+      expect(frame).toContain("⏸ Paused · 30m left")
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("footer badge appends (paused) when items exist without breaking the badge", async () => {
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "pause-footer", title: "Footer paused item" })],
+      mountFooter: true,
+      pause: pausedFor30(),
+    })
+    try {
+      const frame = h.tr.captureCharFrame()
+      expect(frame).toContain("● Attention: 1 (paused)")
+      expect(frame).not.toContain("Attention paused (")
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("shows no pause UI when pause is null or expired", async () => {
+    const noPause = await mountHarness({
+      initialOpen: [makeItem({ id: "no-pause", title: "No pause item" })],
+      mountFooter: true,
+      pause: null,
+    })
+    try {
+      const frame = noPause.tr.captureCharFrame()
+      expect(frame).toContain("● Attention: 1")
+      expect(frame).not.toContain("(paused)")
+      expect(frame).not.toContain("⏸ Paused")
+    } finally {
+      noPause.dispose()
+    }
+
+    const expiredAt = Date.now() - 60000
+    const expired = await mountHarness({
+      initialOpen: [],
+      panelOpen: false,
+      mountFooter: true,
+      pause: { until: expiredAt, pausedAt: expiredAt - 1800000, durationMinutes: 30 },
+    })
+    try {
+      const frame = expired.tr.captureCharFrame()
+      expect(frame).not.toContain("Attention paused")
+      expect(frame).not.toContain("⏸ Paused")
+    } finally {
+      expired.dispose()
+    }
+  })
+
+  test("a pause changed event from another session refreshes this session", async () => {
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "pause-event", title: "Pause event item" })],
+    })
+    try {
+      expect(h.tr.captureCharFrame()).not.toContain("⏸ Paused")
+      h.setPause(pausedFor30())
+      h.resetSnapshotCalls()
+      h.emitChanged({ sessionID: "other-root", reason: "pause" })
+      await Bun.sleep(60)
+      await h.tr.renderOnce()
+      expect(h.snapshotSessionIDs).toContain("s1")
+      expect(h.tr.captureCharFrame()).toContain("⏸ Paused · 30m left")
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("/attention-pause and /attention-resume call rpc.pause", async () => {
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "pause-slash", title: "Slash pause item" })],
+    })
+    try {
+      h.runPanelCommand("attention.pause")
+      await Bun.sleep(60)
+      await h.tr.renderOnce()
+      expect(h.pauseCalls).toEqual([{ sessionID: "s1", action: "pause", minutes: 30 }])
+      expect(h.tr.captureCharFrame()).toContain("⏸ Paused · 30m left")
+
+      h.runPanelCommand("attention.resume")
+      await Bun.sleep(60)
+      await h.tr.renderOnce()
+      expect(h.pauseCalls).toEqual([
+        { sessionID: "s1", action: "pause", minutes: 30 },
+        { sessionID: "s1", action: "resume" },
+      ])
+      expect(h.tr.captureCharFrame()).not.toContain("⏸ Paused")
+    } finally {
+      h.dispose()
+    }
+  })
 })
 
 describe("subscribeChanged", () => {

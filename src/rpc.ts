@@ -156,6 +156,28 @@ export const AttentionRpc = Rpc.define({
         required: ["ok"],
       },
     },
+    pause: {
+      input: {
+        type: "object",
+        properties: {
+          sessionID: { type: "string" },
+          action: { type: "string" },
+          minutes: { type: "number" },
+          reason: { type: "string" },
+        },
+        required: ["sessionID"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          ok: { type: "boolean" },
+          pause: { type: ["object", "null"] },
+          message: { type: "string" },
+        },
+        required: ["ok", "message"],
+      },
+    },
     undoClose: {
       input: {
         type: "object",

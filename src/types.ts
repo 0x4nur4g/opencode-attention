@@ -96,6 +96,13 @@ export interface OtherSessionSummary {
   lastActivityAt?: number
 }
 
+export interface PauseState {
+  until: number
+  pausedAt: number
+  durationMinutes: number
+  reason?: string
+}
+
 export interface SessionSnapshot {
   sessionID: string
   open: QueueItem[]
@@ -105,6 +112,7 @@ export interface SessionSnapshot {
   liveActivity: Record<string, string>
   otherSessions: OtherSessionSummary[]
   staleOtherCount?: number
+  pause?: PauseState | null
   now: number
 }
 

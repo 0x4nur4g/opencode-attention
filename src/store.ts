@@ -1,7 +1,7 @@
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, join } from "node:path"
-import type { ChatMessage, OtherSessionSummary, QueueItem } from "./types.js"
+import type { ChatMessage, OtherSessionSummary, PauseState, QueueItem } from "./types.js"
 import { ANSWER_LOG, answerLogLine, byPriority, redactSecrets } from "./queue.js"
 import type { AnswerRecord } from "./queue.js"
 import { CHAT_KEEP_MESSAGES, CHAT_KEEP_MS } from "./chat.js"
@@ -42,6 +42,8 @@ export class AttentionStore {
   private titlesSig: string | undefined
   private readonly chatSigByRoot = new Map<string, string>()
   private readonly itemSigsByRoot = new Map<string, Map<string, { sig: string; itemID: string }>>()
+  private pauseCache: PauseState | null = null
+  private pauseSig: string | undefined
 
   constructor(rootDir: string) {
     this.rootDir = rootDir
@@ -63,6 +65,92 @@ export class AttentionStore {
 
   private titlesPath(): string {
     return join(this.rootDir, "_titles.json")
+  }
+
+  private pausePath(): string {
+    return join(this.rootDir, "_pause.json")
+  }
+
+  private syncPauseFromDisk(): void {
+    const path = this.pausePath()
+    const sig = fileSig(path)
+    if (sig === undefined) {
+      this.pauseCache = null
+      this.pauseSig = undefined
+      return
+    }
+    if (sig === this.pauseSig) return
+    try {
+      const raw: unknown = JSON.parse(readFileSync(path, "utf8"))
+      if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+        this.pauseCache = null
+        return
+      }
+      const rec = raw as Record<string, unknown>
+      const until = rec.until
+      if (typeof until !== "number" || !Number.isFinite(until)) {
+        this.pauseCache = null
+        return
+      }
+      const pausedAt = typeof rec.pausedAt === "number" && Number.isFinite(rec.pausedAt) ? rec.pausedAt : 0
+      const durationMinutes =
+        typeof rec.durationMinutes === "number" && Number.isFinite(rec.durationMinutes)
+          ? rec.durationMinutes
+          : Math.max(0, Math.ceil((until - pausedAt) / 60000))
+      this.pauseCache = {
+        until,
+        pausedAt,
+        durationMinutes,
+        ...(typeof rec.reason === "string" && rec.reason ? { reason: rec.reason } : {}),
+      }
+      this.pauseSig = sig
+    } catch {
+      // ponytail: malformed _pause.json means not paused; sig left unchanged so next sync retries.
+      this.pauseCache = null
+    }
+  }
+
+  getActivePause(now = Date.now()): PauseState | null {
+    this.syncPauseFromDisk()
+    if (!this.pauseCache) return null
+    if (this.pauseCache.until <= now) {
+      try {
+        rmSync(this.pausePath(), { force: true })
+      } catch {
+        // best-effort expiry cleanup
+      }
+      this.pauseCache = null
+      this.pauseSig = undefined
+      return null
+    }
+    return { ...this.pauseCache }
+  }
+
+  setPause(pause: PauseState): void {
+    const clean: PauseState = {
+      until: pause.until,
+      pausedAt: pause.pausedAt,
+      durationMinutes: pause.durationMinutes,
+      ...(typeof pause.reason === "string" && pause.reason ? { reason: pause.reason } : {}),
+    }
+    this.pauseCache = { ...clean }
+    const path = this.pausePath()
+    this.writeJson(path, clean)
+    const sig = fileSig(path)
+    if (sig !== undefined) this.pauseSig = sig
+  }
+
+  clearPause(): boolean {
+    this.syncPauseFromDisk()
+    const wasActive = this.pauseCache !== null && this.pauseCache.until > Date.now()
+    try {
+      rmSync(this.pausePath(), { force: true })
+    } catch {
+      // best-effort removal
+    }
+    this.pauseCache = null
+    this.pauseSig = undefined
+    return wasActive
   }
 
   private parseItemFile(full: string, entry: string): QueueItem | undefined {
@@ -215,7 +303,7 @@ export class AttentionStore {
     }
     const roots = new Set<string>()
     for (const entry of entries) {
-      if (entry === ANSWER_LOG || entry === "_titles.json" || entry.startsWith(".")) continue
+      if (entry === ANSWER_LOG || entry === "_titles.json" || entry === "_pause.json" || entry.startsWith(".")) continue
       roots.add(entry)
       this.syncItemsFromDisk(entry)
     }
@@ -229,6 +317,7 @@ export class AttentionStore {
 
   private loadAllFromDisk(): void {
     this.syncTitlesFromDisk()
+    this.syncPauseFromDisk()
     let entries: string[]
     try {
       entries = readdirSync(this.rootDir)
@@ -236,7 +325,7 @@ export class AttentionStore {
       return
     }
     for (const entry of entries) {
-      if (entry === ANSWER_LOG || entry === "_titles.json" || entry.startsWith(".")) continue
+      if (entry === ANSWER_LOG || entry === "_titles.json" || entry === "_pause.json" || entry.startsWith(".")) continue
       this.syncChatFromDisk(entry)
       this.syncItemsFromDisk(entry)
     }

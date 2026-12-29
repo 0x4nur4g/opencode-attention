@@ -177,6 +177,19 @@
   color: var(--ny-text);
 }
 
+.ny-root .ny-pause-banner {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--ny-border);
+  color: var(--ny-muted);
+  background: var(--ny-raised);
+  font-size: 12px;
+}
+
 .ny-root .ny-error {
   display: flex;
   flex: 0 0 auto;

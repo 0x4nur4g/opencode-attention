@@ -14,6 +14,7 @@ import type {
   ItemKind,
   ItemUrgency,
   OtherSessionSummary,
+  PauseState,
   PendingClose,
   QueueItem,
   SessionSnapshot,
@@ -204,6 +205,24 @@ function readPendingClose(value: unknown): PendingClose | null | undefined {
   }
 }
 
+function readPause(value: unknown): PauseState | null {
+  if (!isRecord(value) || !finiteNumber(value.until) || !finiteNumber(value.pausedAt) || !finiteNumber(value.durationMinutes)) {
+    return null
+  }
+  return {
+    until: value.until,
+    pausedAt: value.pausedAt,
+    durationMinutes: value.durationMinutes,
+    ...(typeof value.reason === "string" ? { reason: value.reason } : {}),
+  }
+}
+
+const activePauseFor = (snapshot: SessionSnapshot | undefined, now: number): PauseState | undefined =>
+  snapshot?.pause && snapshot.pause.until > now ? snapshot.pause : undefined
+
+const pauseMinutesLeft = (pause: PauseState, now: number): number =>
+  Math.max(0, Math.ceil((pause.until - now) / 60000))
+
 function readSnapshot(value: unknown, requestedSessionID: string): SessionSnapshot | undefined {
   if (
     !isRecord(value) ||
@@ -229,6 +248,7 @@ function readSnapshot(value: unknown, requestedSessionID: string): SessionSnapsh
     closed: value.closed.map(readItem).filter((item): item is QueueItem => item !== undefined),
     chat: value.chat.map(readChatMessage).filter((message): message is ChatMessage => message !== undefined),
     pendingClose,
+    pause: readPause(value.pause),
     liveActivity,
     otherSessions: value.otherSessions
       .map(readOtherSession)
@@ -390,16 +410,53 @@ export default Plugin.define({
       s.pendingClose !== null ||
       s.chat.some((m) => m.kind === "you" && (m.status === "queued" || m.status === "thinking"))
 
+    let lastPausePollAt = 0
+    const pauseExpiryRefreshed = new Set<string>()
     const syncTicker = (): void => {
-      const active = Object.values(state.snapshots).some(isSnapshotWaiting)
+      const waiting = Object.values(state.snapshots).some(isSnapshotWaiting)
+      const hasPause = Object.values(state.snapshots).some(
+        (s) => s.pause !== null && s.pause !== undefined && s.pause.until > Date.now(),
+      )
+      const active = waiting || hasPause
       if (active && ticker === undefined) {
-        ticker = setInterval(() => setState("now", Date.now()), 1000)
+        ticker = setInterval(() => {
+          const nowMs = Date.now()
+          setState("now", nowMs)
+          let pausedNow = false
+          for (const [sid, snap] of Object.entries(state.snapshots)) {
+            if (!snap.pause) continue
+            if (snap.pause.until <= nowMs) {
+              const key = `${sid}:${snap.pause.until}`
+              if (!pauseExpiryRefreshed.has(key) && !activeRefreshCounts.get(sid)) {
+                pauseExpiryRefreshed.add(key)
+                void refreshSnapshot(sid)
+              }
+            } else {
+              pausedNow = true
+            }
+          }
+          // Events may not cross workspaces, so while paused poll ~every 15s via the ticker.
+          if (pausedNow) {
+            if (lastPausePollAt === 0) lastPausePollAt = nowMs
+            else if (nowMs - lastPausePollAt >= 15000) {
+              lastPausePollAt = nowMs
+              for (const [sid, snap] of Object.entries(state.snapshots)) {
+                if (snap.pause && snap.pause.until > nowMs && !activeRefreshCounts.get(sid)) {
+                  void refreshSnapshot(sid)
+                }
+              }
+            }
+          } else {
+            lastPausePollAt = 0
+          }
+        }, 1000)
       } else if (!active && ticker !== undefined) {
         clearInterval(ticker)
         ticker = undefined
+        lastPausePollAt = 0
       }
       // ponytail: SSE-less fallback poll while a DISCUSS reply is pending; gated by in-flight count.
-      if (active && pollTimer === undefined) {
+      if (waiting && pollTimer === undefined) {
         pollTimer = setInterval(() => {
           if (disposed) return
           const panelOpen = context.ui.panel.current()?.name === PANEL_NAME
@@ -415,7 +472,7 @@ export default Plugin.define({
             }
           }
         }, 2500)
-      } else if (!active && pollTimer !== undefined) {
+      } else if (!waiting && pollTimer !== undefined) {
         clearInterval(pollTimer)
         pollTimer = undefined
       }
@@ -757,6 +814,7 @@ export default Plugin.define({
         const prevChatLen = state.snapshots[sessionID]?.chat.length ?? 0
         const focusedID = state.focusedItemID[sessionID] ?? ""
         setState("snapshots", sessionID, snapshot)
+        setState("now", Date.now())
         const wasOpen = focusedID !== "" && prevOpen.some((item) => item.id === focusedID)
         const stillOpen = focusedID !== "" && snapshot.open.some((item) => item.id === focusedID)
         const stillClosed = focusedID !== "" && snapshot.closed.some((item) => item.id === focusedID)
@@ -772,6 +830,7 @@ export default Plugin.define({
         if (
           prevOpen.length > 0 &&
           snapshot.open.length === 0 &&
+          !activePauseFor(snapshot, Date.now()) &&
           (actions?.closeOnEmpty || actions?.returnFocusOnEmpty)
         ) {
           handleQueueEmptied(sessionID, {
@@ -819,6 +878,37 @@ export default Plugin.define({
         showToast(`Could not clear stale sessions: ${errorMessage(error)}`, "error")
       }
       await refreshSnapshot(sessionID)
+    }
+
+    const callPause = async (
+      sessionID: string,
+      action: "pause" | "resume" | "status",
+      minutes?: number,
+    ): Promise<void> => {
+      try {
+        const raw: unknown = await rpc.pause(
+          { sessionID, action, ...(minutes !== undefined ? { minutes } : {}) },
+          rpcOpts(sessionID),
+        )
+        if (!isRecord(raw) || raw.ok !== true) {
+          const reason =
+            isRecord(raw) && typeof raw.message === "string"
+              ? raw.message
+              : isRecord(raw) && typeof raw.error === "string"
+                ? raw.error
+                : `${action === "pause" ? "Pause" : "Resume"} failed.`
+          showToast(reason, "error")
+        } else if (typeof raw.message === "string") {
+          showToast(raw.message, "success")
+        }
+      } catch (error) {
+        showToast(`${action === "pause" ? "Pause" : "Resume"} failed: ${errorMessage(error)}`, "error")
+      }
+      await refreshSnapshot(sessionID)
+    }
+
+    const resumePause = (sessionID: string): void => {
+      void callPause(sessionID, "resume")
     }
 
     const ensureSnapshot = (sessionID: string): void => {
@@ -914,7 +1004,8 @@ export default Plugin.define({
           !handledEmpty &&
           hadOpen &&
           (refreshOpts?.closeOnEmpty || refreshOpts?.returnFocusOnEmpty) &&
-          (state.snapshots[sessionID]?.open.length ?? 0) === 0
+          (state.snapshots[sessionID]?.open.length ?? 0) === 0 &&
+          !activePauseFor(state.snapshots[sessionID], Date.now())
         ) {
           handleQueueEmptied(sessionID, {
             closePanel: refreshOpts.closeOnEmpty === true,
@@ -1090,7 +1181,12 @@ export default Plugin.define({
           )
         }
         const handledEmpty = await refreshSnapshot(sessionID, { closeOnEmpty: true, returnFocusOnEmpty: true })
-        if (!handledEmpty && hadOpen && (state.snapshots[sessionID]?.open.length ?? 0) === 0) {
+        if (
+          !handledEmpty &&
+          hadOpen &&
+          (state.snapshots[sessionID]?.open.length ?? 0) === 0 &&
+          !activePauseFor(state.snapshots[sessionID], Date.now())
+        ) {
           handleQueueEmptied(sessionID, { closePanel: true, returnFocus: true })
         }
       } catch (error) {
@@ -1156,6 +1252,38 @@ export default Plugin.define({
           palette: true,
           bind: "<leader>d",
           run: () => openPanel(true),
+        },
+        {
+          id: "attention.pause",
+          title: "Pause Attention",
+          description: "Pause the Attention queue globally for 30 minutes.",
+          group: "Attention",
+          slash: { name: "attention-pause" },
+          palette: true,
+          run: () => {
+            const sid = routedSessionID()
+            if (sid === undefined) {
+              showToast("Open a session to pause Attention.", "warning")
+              return
+            }
+            void callPause(sid, "pause", 30)
+          },
+        },
+        {
+          id: "attention.resume",
+          title: "Resume Attention",
+          description: "Resume the Attention queue immediately.",
+          group: "Attention",
+          slash: { name: "attention-resume" },
+          palette: true,
+          run: () => {
+            const sid = routedSessionID()
+            if (sid === undefined) {
+              showToast("Open a session to resume Attention.", "warning")
+              return
+            }
+            void callPause(sid, "resume")
+          },
         },
       ],
     }))
@@ -1653,6 +1781,21 @@ export default Plugin.define({
               )}
             </box>
           </box>
+
+          <Show when={activePauseFor(snapshot(), state.now)}>
+            {(pause) => (
+              <box flexDirection="row" alignItems="center" gap={1} flexShrink={0}>
+                <text selectable={false} fg={theme.text.muted}>
+                  ⏸ Paused · {pauseMinutesLeft(pause(), state.now)}m left
+                </text>
+                {chipButton("[Resume]", () => resumePause(sessionID()), {
+                  sessionID: sessionID(),
+                  color: theme.text.feedback.info.base,
+                  paddingX: 0,
+                })}
+              </box>
+            )}
+          </Show>
 
           <Show
             when={snapshot()}
@@ -2520,8 +2663,10 @@ export default Plugin.define({
       const localBlockingCount = (): number =>
         snapshot()?.open.filter((item) => item.urgency === "blocking").length ?? 0
 
+      const pausedNow = (): PauseState | undefined => activePauseFor(snapshot(), state.now)
+
       return (
-        <Show when={props.sidebar ? localCount() > 0 : totalCount() > 0}>
+        <Show when={props.sidebar ? localCount() > 0 : totalCount() > 0 || pausedNow() !== undefined}>
           <Show when={snapshot()} fallback={null}>
             {(currentSnapshot) => (
               <Clickable
@@ -2545,13 +2690,21 @@ export default Plugin.define({
                 ) : (
                   <text
                     selectable={false}
-                    fg={blockingCount() > 0 ? theme.text.feedback.error.base : theme.text.feedback.warning.base}
+                    fg={
+                      pausedNow() && totalCount() === 0
+                        ? theme.text.muted
+                        : blockingCount() > 0
+                          ? theme.text.feedback.error.base
+                          : theme.text.feedback.warning.base
+                    }
                   >
-                    {localCount() === 0
-                      ? `● Attention: ${otherCount()} other`
-                      : otherCount() > 0
-                        ? `● Attention: ${localCount()} (+${otherCount()} other)`
-                        : `● Attention: ${localCount()}`}
+                    {pausedNow() && totalCount() === 0
+                      ? `⏸ Attention paused (${pauseMinutesLeft(pausedNow()!, state.now)}m)`
+                      : `${localCount() === 0
+                          ? `● Attention: ${otherCount()} other`
+                          : otherCount() > 0
+                            ? `● Attention: ${localCount()} (+${otherCount()} other)`
+                            : `● Attention: ${localCount()}`}${pausedNow() ? " (paused)" : ""}`}
                   </text>
                 )}
               </Clickable>
@@ -2577,7 +2730,7 @@ export default Plugin.define({
       const sid = visibleSessionID() ?? routedSessionID()
       if (sid) void refreshSnapshot(sid)
       for (const [key, snap] of Object.entries(state.snapshots)) {
-        if (key !== sid && isSnapshotWaiting(snap)) void refreshSnapshot(key)
+        if (key !== sid && (isSnapshotWaiting(snap) || activePauseFor(snap, Date.now()))) void refreshSnapshot(key)
       }
     }
 
@@ -2611,9 +2764,15 @@ export default Plugin.define({
         })
       }
       for (const [cachedKey, snap] of Object.entries(state.snapshots)) {
-        if (cachedKey !== currentVisibleID && (cachedKey === change.sessionID || snap.sessionID === change.sessionID)) {
+        if (
+          cachedKey !== currentVisibleID &&
+          (change.reason === "pause" || cachedKey === change.sessionID || snap.sessionID === change.sessionID)
+        ) {
           void refreshSnapshot(cachedKey)
         }
+      }
+      if (change.reason === "pause" && routeSessionID && routeSessionID !== currentVisibleID && !state.snapshots[routeSessionID]) {
+        void refreshSnapshot(routeSessionID)
       }
 
       if (change.reason !== "posted") return

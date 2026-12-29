@@ -1,4 +1,4 @@
-import type { ChatMessage, QueueItem } from "./types.js"
+import type { ChatMessage, PauseState, QueueItem } from "./types.js"
 import { attentionTag, clip } from "./queue.js"
 
 export const CLOSE_WAIT_MS = 5000
@@ -422,7 +422,11 @@ export function describeToolCall(tool: string, rawInput: unknown): { activity: s
   }
 }
 
-export function protocolText(openItems: readonly QueueItem[], silentAcks: readonly QueueItem[] = []): string {
+export function protocolText(
+  openItems: readonly QueueItem[],
+  silentAcks: readonly QueueItem[] = [],
+  pause?: PauseState | null,
+): string {
   const openSummary =
     openItems.length === 0
       ? "Currently open items in this session: none."
@@ -440,6 +444,19 @@ export function protocolText(openItems: readonly QueueItem[], silentAcks: readon
           `Silently acknowledged by the user (${silentAcks.length}):`,
           ...silentAcks.map((i) => `- [attention:${i.id}] ${i.answer ?? "Acknowledge"} — ${i.title}`),
         ]
+
+  if (pause) {
+    const remaining = Math.max(1, Math.ceil((pause.until - Date.now()) / 60000))
+    return [
+      "ATTENTION QUEUE (PAUSED — CHAT ONLY):",
+      `Attention is PAUSED (~${remaining}m remaining, until ${new Date(pause.until).toISOString()}${pause.reason ? `; reason: ${pause.reason}` : ""}). The user is away or on phone UI and cannot see the Attention panel.`,
+      "Do NOT call attention_post. Put every decision, approval, human-only action, and important acknowledgment directly in normal chat with clear options so the user can see and answer there.",
+      "Keep working on tasks that do not depend on the answer. If you are blocked, say so briefly and end your turn.",
+      'If the user asks to stop or end the pause or resume Attention, call attention_pause({ action: "resume" }) immediately.',
+      openSummary,
+      ...ackSummary,
+    ].join("\n")
+  }
 
   return [
     "ATTENTION QUEUE:",
