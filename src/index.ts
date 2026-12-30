@@ -4,8 +4,10 @@ import { parseModelSpec } from "./types.js"
 import {
   applyItemUpdate,
   deliveryForAnswer,
+  isSameProject,
   redactSecrets,
   validateNewItem,
+  type ProjectIdentity,
 } from "./queue.js"
 import {
   buildSessionMessage,
@@ -46,6 +48,27 @@ interface SessionMeta {
   exists: boolean
   archived: boolean
   title?: string
+  projectID?: string
+  directory?: string
+}
+
+/** Project identity from a live session info object (projectID + directory/location.directory). */
+function identityFromInfo(info: unknown): ProjectIdentity {
+  if (!info || typeof info !== "object") return {}
+  const obj = info as Record<string, unknown>
+  const loc =
+    typeof obj.location === "object" && obj.location !== null ? (obj.location as Record<string, unknown>) : {}
+  const projectID = typeof obj.projectID === "string" && obj.projectID.trim() ? obj.projectID.trim() : undefined
+  const directory =
+    typeof loc.directory === "string" && loc.directory.trim()
+      ? loc.directory.trim()
+      : typeof obj.directory === "string" && obj.directory.trim()
+        ? obj.directory.trim()
+        : undefined
+  return {
+    ...(projectID ? { projectID } : {}),
+    ...(directory ? { directory } : {}),
+  }
 }
 
 function formatSubagentForRoot(messageText: string, originAgent?: string): string {
@@ -218,11 +241,14 @@ export async function setupAttention(ctx: ServerContext) {
         infoObj.archived === true ||
         (timeObj?.archived !== undefined && timeObj.archived !== null)
       const title = typeof infoObj.title === "string" ? infoObj.title.trim() : ""
+      const identity = identityFromInfo(info)
       const meta: SessionMeta = {
         fetchedAt: now,
         exists: true,
         archived,
         ...(title ? { title } : {}),
+        ...(identity.projectID ? { projectID: identity.projectID } : {}),
+        ...(identity.directory ? { directory: identity.directory } : {}),
       }
       sessionMetaCache.set(sessionID, meta)
       if (title) store.setSessionTitle(sessionID, title)
@@ -231,6 +257,23 @@ export async function setupAttention(ctx: ServerContext) {
       const meta: SessionMeta = { fetchedAt: now, exists: !isSessionNotFoundError(err), archived: false }
       if (!meta.exists) sessionMetaCache.set(sessionID, meta)
       return meta
+    }
+  }
+
+  /** Identity of a session (live info first, then this server's ctx.location). */
+  async function currentIdentity(sessionID: string): Promise<ProjectIdentity> {
+    try {
+      const identity = identityFromInfo(await ctx.session.get({ sessionID }))
+      if (identity.projectID || identity.directory) return identity
+    } catch {
+      // fall back to ctx.location below
+    }
+    const loc = (ctx as { location?: { directory?: unknown; project?: { id?: unknown } } }).location
+    const projectID = typeof loc?.project?.id === "string" && loc.project.id.trim() ? loc.project.id.trim() : undefined
+    const directory = typeof loc?.directory === "string" && loc.directory.trim() ? loc.directory.trim() : undefined
+    return {
+      ...(projectID ? { projectID } : {}),
+      ...(directory ? { directory } : {}),
     }
   }
 
@@ -251,10 +294,20 @@ export async function setupAttention(ctx: ServerContext) {
         meta: await inspectOtherSession(candidate.sessionID, now, bypassCache),
       })),
     )
+    const current = await currentIdentity(rootID)
     const activeSessions: ReturnType<AttentionStore["otherSessionsWithOpen"]> = []
     const staleSessions: ReturnType<AttentionStore["otherSessionsWithOpen"]> = []
     let staleOtherCount = 0
     for (const { candidate, meta } of inspected) {
+      // Scope to the current project: live identity first, then identity stored on
+      // the candidate's queue items. Foreign or undeterminable sessions are excluded
+      // from both the active list and the stale set (so clearStale never touches them).
+      const storedItem = store.listOpen(candidate.sessionID).find((i) => i.projectID || i.directory)
+      const candidateIdentity: ProjectIdentity = {
+        projectID: meta.projectID ?? storedItem?.projectID,
+        directory: meta.directory ?? storedItem?.directory,
+      }
+      if (!isSameProject(current, candidateIdentity)) continue
       if (!meta.exists || meta.archived || now - (candidate.lastActivityAt ?? 0) > maxAgeMs) {
         staleOtherCount += candidate.openCount
         staleSessions.push(candidate)
@@ -918,12 +971,15 @@ export async function setupAttention(ctx: ServerContext) {
             content: `Item "${existing.id}" already exists (status: ${existing.status}). Use attention_update to edit an open item or pick a new unique id.`,
           }
         }
+        const postIdentity = await currentIdentity(toolCtx.sessionID)
         const validated = validateNewItem(
           {
             id: String(input.id ?? ""),
             sessionID: toolCtx.sessionID,
             rootSessionID: rootID,
             originAgent: isChild ? (toolCtx.agent || agent || "subagent") : undefined,
+            projectID: postIdentity.projectID,
+            directory: postIdentity.directory,
             kind: typeof input.kind === "string" ? input.kind : undefined,
             urgency: typeof input.urgency === "string" ? input.urgency : undefined,
             title: String(input.title ?? ""),
@@ -1265,11 +1321,14 @@ export async function setupAttention(ctx: ServerContext) {
         suffix += 1
       }
 
+      const catchIdentity = await currentIdentity(event.sessionID)
       const validated = validateNewItem(
         {
           id: finalId,
           sessionID: event.sessionID,
           rootSessionID: rootID,
+          projectID: catchIdentity.projectID,
+          directory: catchIdentity.directory,
           kind: caught.kind,
           urgency: caught.urgency,
           title: caught.title,

@@ -82,6 +82,8 @@ function readItem(value: unknown): QueueItem | undefined {
     sessionID,
     rootSessionID,
     ...(typeof value.originAgent === "string" ? { originAgent: value.originAgent } : {}),
+    ...(typeof value.projectID === "string" ? { projectID: value.projectID } : {}),
+    ...(typeof value.directory === "string" ? { directory: value.directory } : {}),
     kind,
     urgency,
     title,
@@ -2772,11 +2774,23 @@ export default Plugin.define({
       }
 
       if (change.reason !== "posted") return
+      const routedTargetID =
+        routeSessionID &&
+        (routeSessionID === change.sessionID ||
+          state.snapshots[routeSessionID]?.sessionID === change.sessionID)
+          ? routeSessionID
+          : undefined
+      // Scope arrivals to sessions this panel knows; the server already scopes
+      // otherSessions to the current project, so foreign-project arrivals stay silent.
+      const knownSession =
+        routedTargetID !== undefined ||
+        state.snapshots[change.sessionID] !== undefined ||
+        Object.values(state.snapshots).some((s) => s.otherSessions.some((o) => o.sessionID === change.sessionID))
       const alreadyFocused =
         panel?.name === PANEL_NAME &&
         panel.sessionID === panelFocusID &&
         state.panelFocused[panelFocusID] === true
-      if (!alreadyFocused) {
+      if (!alreadyFocused && knownSession) {
         context.ui.toast.show({
           title: "Attention",
           message: change.title ?? "A new item needs your attention.",
@@ -2785,7 +2799,7 @@ export default Plugin.define({
         })
       }
 
-      if (context.options.notifyOnArrival !== false) {
+      if (knownSession && context.options.notifyOnArrival !== false) {
         void context.attention
           .notify({
             title: "Attention",
@@ -2796,12 +2810,6 @@ export default Plugin.define({
           .catch(() => undefined)
       }
 
-      const routedTargetID =
-        routeSessionID &&
-        (routeSessionID === change.sessionID ||
-          state.snapshots[routeSessionID]?.sessionID === change.sessionID)
-          ? routeSessionID
-          : undefined
       if (context.options.autoOpenPanel !== false && routedTargetID) {
         const currentFocused = selectedOpenItem(routedTargetID)
         if (change.itemID && (!currentFocused || (change.urgency === "blocking" && currentFocused.urgency !== "blocking"))) {

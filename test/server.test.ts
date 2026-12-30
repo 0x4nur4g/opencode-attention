@@ -56,6 +56,9 @@ function createMockContext(opts: {
       parentID?: string
       title?: string
       agent?: string
+      projectID?: string
+      directory?: string
+      location?: { directory: string }
       model?: ModelSpec
       archived?: boolean
       time?: { archived?: number | string }
@@ -137,7 +140,9 @@ function createMockContext(opts: {
         opts.onSessionGet?.(sessionID)
         const s = sessions[sessionID]
         if (!s) throw new Error("not found")
-        return s
+        // Existing fixtures predate project scoping: default every mock session to
+        // ctx.location's project unless the fixture overrides it explicitly.
+        return { projectID: "proj_1", directory: process.cwd(), ...s }
       },
       create: async (input: any) => {
         const id = `ses_scratch_${createdSessions.length + 1}`
@@ -523,6 +528,130 @@ describe("opencode-attention server plugin", () => {
       expect(snap.staleOtherCount).toBe(0)
       expect(snap.open.map((item) => item.id)).toEqual(["current-item"])
       expect(snap.otherSessions.map((session) => session.sessionID)).toEqual(["ses_active"])
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("otherSessions, staleOtherCount, and clearStale are scoped to the current project", async () => {
+    const queueDir = makeTempDir()
+    const ageItem = (sessionID: string, id: string) => {
+      const path = join(queueDir, sessionID, `${id}.json`)
+      const item = JSON.parse(readFileSync(path, "utf8"))
+      const old = Date.now() - STALE_OTHER_MS - 1
+      writeFileSync(path, JSON.stringify({ ...item, createdAt: old, updatedAt: old }))
+    }
+    const seed = createMockContext({
+      queueDir,
+      sessions: {
+        ses_a1: { id: "ses_a1", title: "A1", projectID: "proj-a", directory: "/repo-a" },
+        ses_a2: { id: "ses_a2", title: "A2", projectID: "proj-a", directory: "/other-a" },
+        ses_b1: { id: "ses_b1", title: "B1", projectID: "proj-b", directory: "/repo-b" },
+        ses_adel: { id: "ses_adel", title: "A deleted", projectID: "proj-a", directory: "/repo-a" },
+        ses_bdel: { id: "ses_bdel", title: "B deleted", projectID: "proj-b", directory: "/repo-b" },
+        ses_legacy: { id: "ses_legacy", title: "Legacy", projectID: "proj-a", directory: "/repo-a" },
+      },
+    })
+    const cleanupSeed = await setupAttention(seed.ctx)
+    try {
+      const post = seed.tools.get("attention_post")
+      for (const [sessionID, id] of [
+        ["ses_a1", "a1-item"],
+        ["ses_a2", "a2-item"],
+        ["ses_b1", "b1-item"],
+        ["ses_b1", "b-stale-item"],
+        ["ses_adel", "adel-item"],
+        ["ses_bdel", "bdel-item"],
+        ["ses_legacy", "legacy-item"],
+      ]) {
+        await post.execute(
+          { id, title: `Question ${id}`, plainSummary: "Choose.", options: ["A", "B"] },
+          { sessionID, agent: "build" },
+        )
+      }
+      // Identity is persisted on new items.
+      const b1 = JSON.parse(readFileSync(join(queueDir, "ses_b1", "b1-item.json"), "utf8"))
+      expect(b1.projectID).toBe("proj-b")
+      expect(b1.directory).toBe("/repo-b")
+      ageItem("ses_b1", "b-stale-item")
+      ageItem("ses_adel", "adel-item")
+      ageItem("ses_bdel", "bdel-item")
+      // Legacy item: strip stored identity as if written before this feature.
+      const legacyPath = join(queueDir, "ses_legacy", "legacy-item.json")
+      const legacy = JSON.parse(readFileSync(legacyPath, "utf8"))
+      delete legacy.projectID
+      delete legacy.directory
+      const old = Date.now() - STALE_OTHER_MS - 1
+      writeFileSync(legacyPath, JSON.stringify({ ...legacy, createdAt: old, updatedAt: old }))
+    } finally {
+      await cleanupSeed()
+    }
+
+    const env = createMockContext({
+      queueDir,
+      sessions: {
+        ses_a1: { id: "ses_a1", title: "A1", projectID: "proj-a", directory: "/repo-a" },
+        ses_a2: { id: "ses_a2", title: "A2", projectID: "proj-a", directory: "/other-a" },
+        ses_b1: { id: "ses_b1", title: "B1", projectID: "proj-b", directory: "/repo-b" },
+      },
+    })
+    const cleanup = await setupAttention(env.ctx)
+    try {
+      const snapA = (await env.rpcHandlers.snapshot!({ sessionID: "ses_a1" }, {})) as SessionSnapshot
+      // Same project (different directory) is visible; proj-b is not, live or deleted.
+      expect(snapA.otherSessions.map((s) => s.sessionID)).toEqual(["ses_a2"])
+      // Only the deleted same-project aged item counts stale; foreign/legacy count nowhere.
+      expect(snapA.staleOtherCount).toBe(1)
+      expect(snapA.open[0]?.projectID).toBe("proj-a")
+
+      const snapB = (await env.rpcHandlers.snapshot!({ sessionID: "ses_b1" }, {})) as SessionSnapshot
+      expect(snapB.otherSessions).toEqual([])
+      expect(snapB.staleOtherCount).toBe(1)
+
+      const result = await env.rpcHandlers.clearStale!({ sessionID: "ses_a1" }, {})
+      expect(result).toEqual({ cleared: 1 })
+      const statusOf = (sessionID: string, id: string) =>
+        JSON.parse(readFileSync(join(queueDir, sessionID, `${id}.json`), "utf8")).status
+      expect(statusOf("ses_adel", "adel-item")).toBe("withdrawn")
+      expect(statusOf("ses_b1", "b1-item")).toBe("open")
+      expect(statusOf("ses_b1", "b-stale-item")).toBe("open")
+      expect(statusOf("ses_bdel", "bdel-item")).toBe("open")
+      expect(statusOf("ses_legacy", "legacy-item")).toBe("open")
+      expect(statusOf("ses_a2", "a2-item")).toBe("open")
+
+      // Pause stays global across projects.
+      await env.rpcHandlers.pause!({ sessionID: "ses_a1", action: "pause" }, {})
+      const snapB2 = (await env.rpcHandlers.snapshot!({ sessionID: "ses_b1" }, {})) as SessionSnapshot
+      expect(snapB2.pause).not.toBeNull()
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("global project sessions scope by directory", async () => {
+    const queueDir = makeTempDir()
+    const sessions = {
+      ses_cur: { id: "ses_cur", title: "Current", projectID: "global", directory: "/repo-x" },
+      ses_same: { id: "ses_same", title: "Same dir", projectID: "global", directory: "/repo-x/" },
+      ses_diff: { id: "ses_diff", title: "Diff dir", projectID: "global", directory: "/repo-y" },
+    }
+    const env = createMockContext({ queueDir, sessions })
+    const cleanup = await setupAttention(env.ctx)
+    try {
+      const post = env.tools.get("attention_post")
+      for (const [sessionID, id] of [
+        ["ses_cur", "cur-item"],
+        ["ses_same", "same-item"],
+        ["ses_diff", "diff-item"],
+      ]) {
+        await post.execute(
+          { id, title: `Question ${id}`, plainSummary: "Choose.", options: ["A", "B"] },
+          { sessionID, agent: "build" },
+        )
+      }
+      const snap = (await env.rpcHandlers.snapshot!({ sessionID: "ses_cur" }, {})) as SessionSnapshot
+      expect(snap.otherSessions.map((s) => s.sessionID)).toEqual(["ses_same"])
+      expect(snap.staleOtherCount).toBe(0)
     } finally {
       await cleanup()
     }

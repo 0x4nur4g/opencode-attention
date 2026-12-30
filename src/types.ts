@@ -10,6 +10,10 @@ export interface QueueItem {
   rootSessionID: string
   /** Optional label for the posting subagent when rolled up from a child session. */
   originAgent?: string
+  /** Project of the posting session, for scoping cross-session views to one project. */
+  projectID?: string
+  /** Directory of the posting session, for scoping when no project id is available. */
+  directory?: string
   kind: ItemKind
   urgency: ItemUrgency
   /** One-line question or attention headline. */

@@ -162,6 +162,8 @@ export class AttentionStore {
           sessionID: typeof raw.sessionID === "string" ? raw.sessionID : entry,
           rootSessionID: typeof raw.rootSessionID === "string" ? raw.rootSessionID : entry,
           ...(typeof raw.originAgent === "string" ? { originAgent: raw.originAgent } : {}),
+          ...(typeof raw.projectID === "string" ? { projectID: raw.projectID } : {}),
+          ...(typeof raw.directory === "string" ? { directory: raw.directory } : {}),
           kind: raw.kind ?? "decision",
           urgency: raw.urgency ?? "normal",
           title: raw.title,

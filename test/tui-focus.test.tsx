@@ -136,6 +136,7 @@ async function mountHarness(opts: HarnessOptions) {
   const layers: Array<() => any> = []
   const dispatched: string[] = []
   const answerCalls: Array<{ sessionID: string; itemID: string; answer: string; typed?: boolean }> = []
+  const toasts: Array<{ title?: string; message?: string }> = []
   const dismissCalls: Array<{ sessionID: string; itemID: string; reason?: string }> = []
   const sendChatCalls: Array<{ sessionID: string; itemID: string; text: string; explainSimply?: boolean }> = []
   const [panelFocused, setPanelFocused] = createSignal(false)
@@ -269,7 +270,7 @@ async function mountHarness(opts: HarnessOptions) {
         },
       },
       ui: {
-        toast: { show: () => {} },
+        toast: { show: (spec: any) => { toasts.push(spec) } },
         dialog: { confirm: async () => true, prompt: async () => "" },
         router: { current: () => ({ type: "session", sessionID: opts.routedSessionID ?? "s1" }), navigate: () => {} },
         panel: {
@@ -409,6 +410,7 @@ async function mountHarness(opts: HarnessOptions) {
       currentPause = next
     },
     answerCalls,
+    toasts,
     dismissCalls,
     sendChatCalls,
     emitChanged(data: Record<string, unknown>) {
@@ -1498,6 +1500,39 @@ describe("TUI attention focus return", () => {
       expect(frame).toContain("Checked: source checked")
       expect(frame).toContain("Sent to session")
       expect(frame).not.toMatch(/[┌┐└┘]/)
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("posted arrival for an unknown (other-project) session does not toast or open", async () => {
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "mine", title: "Mine" })],
+      panelOpen: false,
+    })
+    try {
+      h.emitChanged({
+        sessionID: "s-foreign",
+        reason: "posted",
+        itemID: "foreign",
+        title: "Foreign arrival",
+        urgency: "blocking",
+      })
+      await Bun.sleep(60)
+      await h.tr.renderOnce()
+      expect(h.toasts).toHaveLength(0)
+      expect(h.panelOpen).toBe(false)
+      // An arrival for the routed session still toasts.
+      h.emitChanged({
+        sessionID: "s1",
+        reason: "posted",
+        itemID: "mine",
+        title: "Mine again",
+        urgency: "normal",
+      })
+      await Bun.sleep(60)
+      await h.tr.renderOnce()
+      expect(h.toasts.some((t: any) => String(t.message ?? "").includes("Mine again"))).toBe(true)
     } finally {
       h.dispose()
     }
