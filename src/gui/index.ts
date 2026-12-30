@@ -599,6 +599,7 @@ function setup(ctx: WindowContext): void {
         void refresh(s.id)
       } else {
         activeRoute = undefined
+        lastKnownSession = undefined
       }
       clearDrafts()
       syncTimers()
@@ -637,10 +638,22 @@ function setup(ctx: WindowContext): void {
   const kindLabel = (kind: string): string => kind.toUpperCase()
   const urgencyColor = (u: string): SemanticToken =>
     u === "blocking" ? "status-danger" : u === "normal" ? "status-warning" : "text-muted"
-  // Display-only soft break: insert a space every 40 chars inside long unspaced tokens
-  // so they can wrap (no break-word prop exists). Never applied to strings sent over RPC or markdown.
+  // Display-only soft break: insert a space every 28 code points inside long unspaced
+  // tokens so they can wrap (no break-word prop exists; iterating by code point never
+  // splits a surrogate pair). Never applied to strings sent over RPC or markdown.
   const softBreak = (str: string): string =>
-    str.replace(/\S{40,}/g, (m) => m.replace(/(.{40})/g, "$1 ").replace(/\s+$/, ""))
+    str.replace(/\S{28,}/g, (tok) => {
+      let out = ""
+      let count = 0
+      for (let i = 0; i < tok.length; ) {
+        const ch = String.fromCodePoint(tok.codePointAt(i) ?? 0)
+        out += ch
+        count += 1
+        i += ch.length
+        if (count % 28 === 0 && i < tok.length) out += " "
+      }
+      return out
+    })
   const text = (s: string, color: SemanticToken = "text-base", weight?: FontWeight, size = 13): UiNode =>
     ui.text(softBreak(s), { size, weight, color, wrap: true, shrink: true, minW: 0 })
   const btn = (label: string, onPress: () => void, opts?: UiButtonProps): UiNode =>
@@ -669,10 +682,15 @@ function setup(ctx: WindowContext): void {
         align: "start",
         disabled: opts?.disabled,
         onPress,
+        role: "button",
+        focusable: true,
+        label,
+        cursor: "pointer",
+        opacity: opts?.disabled ? 0.55 : undefined,
       },
       [
         ...(gutter
-          ? [ui.text(gutter, { size: 13, color: opts?.gutterColor ?? "text-muted", w: 38, minW: 38, shrink: false })]
+          ? [ui.text(gutter, { size: 13, color: opts?.gutterColor ?? "text-muted", w: 46, minW: 46, shrink: false })]
           : []),
         ui.text(softBreak(label), {
           size: 13,
@@ -774,7 +792,7 @@ function setup(ctx: WindowContext): void {
         (typeof m.seconds === "number" ? ` · ${m.seconds.toFixed(1)}s` : "")
       const nodes: UiNode[] = [text(head, "text-interactive", "bold")]
       if (m.checked && m.checked.length > 0) nodes.push(text(`Checked: ${m.checked.join(" · ")}`, "text-muted", undefined, 12))
-      nodes.push(ui.markdown({ source: m.text, w: "full", minW: 0 }))
+      nodes.push(ui.markdown({ source: m.text, w: "full", minW: 0, shrink: true }))
       return ui.col({ key: m.id, w: "full", fill: "surface-1", radius: 8, px: 10, py: 6, gap: 4 }, nodes)
     }
     const head = `Sent to session · ${
@@ -920,7 +938,7 @@ function setup(ctx: WindowContext): void {
               fire()
             },
           },
-          [ui.markdown({ source: item.details, w: "full", minW: 0 })],
+          [ui.markdown({ source: item.details, w: "full", minW: 0, shrink: true })],
         ),
       )
     }
@@ -1405,20 +1423,28 @@ function setup(ctx: WindowContext): void {
     slash: { name: "attention" },
     section: "session",
     run: () => {
-      const sid = commandSession()
+      // Only the routed/active route may name a session here; the pill/render
+      // fallback (lastKnownSession) must never be passed to TogglePanel.
+      const sid = activeRoute?.sessionID ?? readRouted()?.sessionID
+      let before: string | undefined
+      try {
+        before = Layout.PanelState("main")
+      } catch {
+        // unknown state
+      }
       try {
         Layout.TogglePanel("main", sid ? { sessionId: sid } : undefined)
       } catch {
         // ignore
       }
-      if (!sid) {
-        let ps: string | undefined
+      if (!sid && before !== "selected" && before !== "visible") {
+        let after: string | undefined
         try {
-          ps = Layout.PanelState("main")
+          after = Layout.PanelState("main")
         } catch {
-          // ignore
+          // unknown state
         }
-        if (ps === "closed") {
+        if (after === undefined || after === "closed") {
           toast("Send a first message in this session, then open Attention.", "warning")
         }
       }

@@ -663,7 +663,7 @@ function loadBundle(opts: HarnessOpts = {}) {
     const h: any = {
       ctx, server, timers, calls, panels, pills, commands, menuItems, services, logs,
       session,
-      setSession(s: any) { if (s === null) { session = null; routedSig.Fire(undefined); return } Object.assign(session, s); routedSig.Fire(session) },
+      setSession(s: any) { if (s === null) { session = null; routedSig.Fire(undefined); return } if (session === null) session = { ...s }; else Object.assign(session, s); routedSig.Fire(session) },
       setSnapshot(snap: any) { server.snapshots.set(snap.sessionID ?? SESS, snap) },
       snapshot() { return server.snapshotFor(session.id) },
       render(over: any = {}) {
@@ -685,7 +685,7 @@ function loadBundle(opts: HarnessOpts = {}) {
         return { view: view ?? null, spec, menuTexts }
       },
       emit(type: string, data: any, extra: any = {}) {
-        const event = { type, data, serverId: "local", server: "local", directory: session.directory, ...extra }
+        const event = { type, data, serverId: "local", server: "local", directory: session?.directory ?? "", ...extra }
         for (const [prefix, fns] of eventSubs) if (type.startsWith(prefix)) for (const fn of [...fns]) fn(event)
       },
       makeItem, makeSnapshot,
@@ -1369,6 +1369,17 @@ describe("wrapping (no horizontal overflow)", () => {
     expect(send?.props.shrink).toBe(false)
   })
 
+  test("soft break chunks by code point and never splits surrogate pairs", async () => {
+    const token = "x".repeat(27) + "\u{1F600}\u{1F600}\u{1F600}"
+    const h = await loadBundle({
+      snapshot: makeSnapshot({ open: [makeItem({ options: [token, "Keep"], recommended: undefined })] }),
+    })
+    const tree = h.render()
+    const node = allNodes(tree).find((n) => n.type === "text" && String(n.content ?? "").includes("\u{1F600}"))
+    expect(node).toBeTruthy()
+    expect(String(node!.content)).toBe("x".repeat(27) + "\u{1F600} \u{1F600}\u{1F600}")
+  })
+
   test("discuss you-message and inbox rows carry wrap props", async () => {
     const longText = "please-explain-this-extremely-long-unspaced-token-in-detail-now"
     const h = await loadBundle({
@@ -1379,7 +1390,7 @@ describe("wrapping (no horizontal overflow)", () => {
     })
     expect(h.clickSegmentedLabel("Discuss")).toBe(true)
     const dTree = h.render()
-    const youNode = allNodes(dTree).find((n) => n.type === "text" && String(n.content ?? "").includes("please-explain-this-extremely-long"))
+    const youNode = allNodes(dTree).find((n) => n.type === "text" && String(n.content ?? "").includes("please-explain-this-extremel"))
     expect(youNode).toBeTruthy()
     // Display-only soft break inserted inside the long token.
     expect(String(youNode!.content)).not.toBe(longText)
@@ -1591,24 +1602,54 @@ describe("review regressions", () => {
     expect(JSON.stringify(h.calls.toasts)).not.toContain("Open a session")
   })
 
-  test("/attention works when the session is only known from panel render props", async () => {
+  test("/attention passes no sessionId when the session is only known from panel render props", async () => {
     const h = await loadBundle({ session: null })
     h.render({ sessionId: SESS, directory: "/proj" })
     h.commands.get("toggle").run()
     await h.flush()
     const last = h.calls.togglePanel[h.calls.togglePanel.length - 1]
-    expect(last?.options?.sessionId).toBe(SESS)
-    expect(JSON.stringify(h.calls.toasts)).not.toContain("Open a session to view its attention queue.")
+    expect(last?.options).toBeUndefined()
   })
 
-  test("/attention works when the session is only known from pill show props", async () => {
+  test("/attention passes no sessionId when the session is only known from pill show props", async () => {
     const h = await loadBundle({ session: null })
     h.pill({ sessionId: SESS, directory: "/proj" })
     h.commands.get("toggle").run()
     await h.flush()
     const last = h.calls.togglePanel[h.calls.togglePanel.length - 1]
-    expect(last?.options?.sessionId).toBe(SESS)
-    expect(JSON.stringify(h.calls.toasts)).not.toContain("Open a session to view its attention queue.")
+    expect(last?.options).toBeUndefined()
+  })
+
+  test("RoutedChanged undefined clears the render/pill session fallback", async () => {
+    const h = await loadBundle({ session: null })
+    const posted = () =>
+      h.emit("rpc.attention.changed", { sessionID: SESS, reason: "posted", itemID: "x1", title: "Hi", urgency: "normal" })
+    h.pill({ sessionId: SESS, directory: "/proj" })
+    posted()
+    await h.flush()
+    const openedOnce = h.calls.openPanel.length
+    expect(openedOnce).toBeGreaterThan(0)
+    // Route somewhere, then to no session: the fallback must be forgotten.
+    h.setSession({ id: SESS, serverId: "local", directory: "/proj", title: "S" })
+    await h.flush()
+    h.setSession(null)
+    await h.flush()
+    posted()
+    await h.flush()
+    expect(h.calls.openPanel.length).toBe(openedOnce)
+  })
+
+  test("/attention closing an open panel never toasts; listed-after does not toast", async () => {
+    const h = await loadBundle({ session: null })
+    h.calls.panelState.set("main", "visible")
+    h.commands.get("toggle").run()
+    await h.flush()
+    expect(h.calls.toasts).toHaveLength(0)
+    const h2 = await loadBundle({ session: null })
+    h2.calls.panelState.set("main", "listed")
+    h2.commands.get("toggle").run()
+    await h2.flush()
+    expect(h2.calls.toasts).toHaveLength(0)
   })
 
   test("/attention with no known session toggles without options, then toasts only if still closed", async () => {

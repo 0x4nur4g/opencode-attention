@@ -774,6 +774,7 @@ function setup(ctx) {
         refresh(s.id);
       } else {
         activeRoute = undefined;
+        lastKnownSession = undefined;
       }
       clearDrafts();
       syncTimers();
@@ -806,7 +807,19 @@ function setup(ctx) {
   });
   const kindLabel = (kind) => kind.toUpperCase();
   const urgencyColor = (u) => u === "blocking" ? "status-danger" : u === "normal" ? "status-warning" : "text-muted";
-  const softBreak = (str) => str.replace(/\S{40,}/g, (m) => m.replace(/(.{40})/g, "$1 ").replace(/\s+$/, ""));
+  const softBreak = (str) => str.replace(/\S{28,}/g, (tok) => {
+    let out = "";
+    let count = 0;
+    for (let i = 0;i < tok.length; ) {
+      const ch = String.fromCodePoint(tok.codePointAt(i) ?? 0);
+      out += ch;
+      count += 1;
+      i += ch.length;
+      if (count % 28 === 0 && i < tok.length)
+        out += " ";
+    }
+    return out;
+  });
   const text = (s, color = "text-base", weight, size = 13) => ui.text(softBreak(s), { size, weight, color, wrap: true, shrink: true, minW: 0 });
   const btn = (label, onPress, opts) => ui.button({ text: label, size: "small", variant: "neutral", ...opts, onPress });
   const cardRow = (key, gutter, label, onPress, opts) => ui.row({
@@ -821,9 +834,14 @@ function setup(ctx) {
     gap: 8,
     align: "start",
     disabled: opts?.disabled,
-    onPress
+    onPress,
+    role: "button",
+    focusable: true,
+    label,
+    cursor: "pointer",
+    opacity: opts?.disabled ? 0.55 : undefined
   }, [
-    ...gutter ? [ui.text(gutter, { size: 13, color: opts?.gutterColor ?? "text-muted", w: 38, minW: 38, shrink: false })] : [],
+    ...gutter ? [ui.text(gutter, { size: 13, color: opts?.gutterColor ?? "text-muted", w: 46, minW: 46, shrink: false })] : [],
     ui.text(softBreak(label), {
       size: 13,
       weight: opts?.labelWeight,
@@ -898,7 +916,7 @@ function setup(ctx) {
       const nodes = [text(head, "text-interactive", "bold")];
       if (m.checked && m.checked.length > 0)
         nodes.push(text(`Checked: ${m.checked.join(" · ")}`, "text-muted", undefined, 12));
-      nodes.push(ui.markdown({ source: m.text, w: "full", minW: 0 }));
+      nodes.push(ui.markdown({ source: m.text, w: "full", minW: 0, shrink: true }));
       return ui.col({ key: m.id, w: "full", fill: "surface-1", radius: 8, px: 10, py: 6, gap: 4 }, nodes);
     }
     const head = `Sent to session · ${m.silent ? "silent acknowledgment" : `${m.count} chat message${m.count === 1 ? "" : "s"}`}`;
@@ -1004,7 +1022,7 @@ function setup(ctx) {
           st.detailsOpen[item.id] = e?.open === true;
           fire();
         }
-      }, [ui.markdown({ source: item.details, w: "full", minW: 0 })]));
+      }, [ui.markdown({ source: item.details, w: "full", minW: 0, shrink: true })]));
     }
     return nodes;
   }
@@ -1398,16 +1416,20 @@ function setup(ctx) {
     slash: { name: "attention" },
     section: "session",
     run: () => {
-      const sid = commandSession();
+      const sid = activeRoute?.sessionID ?? readRouted()?.sessionID;
+      let before;
+      try {
+        before = Layout.PanelState("main");
+      } catch {}
       try {
         Layout.TogglePanel("main", sid ? { sessionId: sid } : undefined);
       } catch {}
-      if (!sid) {
-        let ps;
+      if (!sid && before !== "selected" && before !== "visible") {
+        let after;
         try {
-          ps = Layout.PanelState("main");
+          after = Layout.PanelState("main");
         } catch {}
-        if (ps === "closed") {
+        if (after === undefined || after === "closed") {
           toast("Send a first message in this session, then open Attention.", "warning");
         }
       }
