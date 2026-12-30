@@ -58,6 +58,9 @@ function setup(ctx: WindowContext): void {
   const trailing = new Set<string>()
   const pauseExpiryDone = new Set<string>()
   let activeRoute: RouteInfo | undefined
+  // Last session the host handed us (panel render / pill show props). Fallback source
+  // for commands when Sessions.Routed() yields nothing in this window.
+  let lastKnownSession: RouteInfo | undefined
   let disposed = false
   let nowMs = Date.now()
   let tickId: number | undefined
@@ -106,7 +109,29 @@ function setup(ctx: WindowContext): void {
     }
     return undefined
   }
-  const activeID = (): string | undefined => activeRoute?.sessionID ?? readRouted()?.sessionID
+  const activeID = (): string | undefined =>
+    activeRoute?.sessionID ?? readRouted()?.sessionID ?? lastKnownSession?.sessionID
+
+  function noteSession(sessionID: string | undefined, directory?: string): void {
+    if (!sessionID) return
+    let server: string | undefined
+    try {
+      server = Servers.Current() ?? undefined
+    } catch {
+      // omit server
+    }
+    // Only inherit fallback fields from the SAME session (cached route or last known);
+    // a new session must never be recorded with the previous session's directory/server,
+    // and omitted arguments must not wipe a cached route for this session.
+    const prev =
+      routes.get(sessionID) ?? (lastKnownSession?.sessionID === sessionID ? lastKnownSession : undefined)
+    lastKnownSession = {
+      sessionID,
+      directory: directory || prev?.directory,
+      server: server ?? prev?.server,
+    }
+    routes.set(sessionID, lastKnownSession)
+  }
   const routeFor = (sid: string): RouteInfo | undefined => {
     const known = routes.get(sid)
     if (known) return known
@@ -581,6 +606,16 @@ function setup(ctx: WindowContext): void {
     })
   } catch {
     // ignore
+  }
+  // Seed the active route once after subscribing to RoutedChanged (Routed() is
+  // per-window and may be null at home / on a draft before its first message).
+  if (!activeRoute) {
+    const initial = readRouted()
+    if (initial) {
+      activeRoute = initial
+      routes.set(initial.sessionID, initial)
+      void refresh(initial.sessionID)
+    }
   }
   try {
     Server.Connected.Connect(() => {
@@ -1134,6 +1169,7 @@ function setup(ctx: WindowContext): void {
   function renderPanel(_view: View, props: PanelProps): UiNode {
     changed.Version()
     const sid = props.sessionId
+    noteSession(sid, props.directory)
     if (!sid) {
       return ui.col({ w: "full", px: 12, py: 10 }, [text("Open a session to view its attention queue.", "text-muted")])
     }
@@ -1224,6 +1260,7 @@ function setup(ctx: WindowContext): void {
     show: (props: ComposerPillProps) => {
       changed.Version()
       const sid = props.sessionId
+      noteSession(sid, props.directory)
       if (!sid) return null
       const snap = snapshots.get(sid)
       if (!snap) return null
@@ -1282,6 +1319,7 @@ function setup(ctx: WindowContext): void {
     },
     run: (props: ComposerPillProps) => {
       const sid = props.sessionId
+      noteSession(sid, props.directory)
       if (!sid) return
       const snap = snapshots.get(sid)
       const own = snap?.open.length ?? 0
@@ -1300,19 +1338,26 @@ function setup(ctx: WindowContext): void {
   ctx.AddCommand({
     id: "toggle",
     title: "Toggle Attention panel",
-    bind: "mod+shift+a",
+    bind: "mod+alt+a",
     slash: { name: "attention" },
     section: "session",
     run: () => {
       const sid = commandSession()
-      if (!sid) {
-        toast("Open a session to view its attention queue.", "warning")
-        return
-      }
       try {
-        Layout.TogglePanel("main", { sessionId: sid })
+        Layout.TogglePanel("main", sid ? { sessionId: sid } : undefined)
       } catch {
         // ignore
+      }
+      if (!sid) {
+        let ps: string | undefined
+        try {
+          ps = Layout.PanelState("main")
+        } catch {
+          // ignore
+        }
+        if (ps === "closed") {
+          toast("Send a first message in this session, then open Attention.", "warning")
+        }
       }
     },
   })
@@ -1322,12 +1367,9 @@ function setup(ctx: WindowContext): void {
     slash: { name: "attention-pause" },
     section: "session",
     run: () => {
-      const sid = commandSession()
-      if (!sid) {
-        toast("Open a session to pause Attention.", "warning")
-        return
-      }
-      void pauseFlow(sid, "pause")
+      // Pause is global server-side; "global" is safe when no session is known
+      // (resolveRootSession falls back to the input id; persisted pause has no sessionID).
+      void pauseFlow(commandSession() ?? "global", "pause")
     },
   })
   ctx.AddCommand({
@@ -1336,12 +1378,7 @@ function setup(ctx: WindowContext): void {
     slash: { name: "attention-resume" },
     section: "session",
     run: () => {
-      const sid = commandSession()
-      if (!sid) {
-        toast("Open a session to resume Attention.", "warning")
-        return
-      }
-      void pauseFlow(sid, "resume")
+      void pauseFlow(commandSession() ?? "global", "resume")
     },
   })
   ctx.AddMenuItem({
@@ -1358,12 +1395,6 @@ function setup(ctx: WindowContext): void {
     },
   })
 
-  const initial = readRouted()
-  if (initial) {
-    activeRoute = initial
-    routes.set(initial.sessionID, initial)
-    void refresh(initial.sessionID)
-  }
 }
 
 module.exports = plugin.defineWindow(setup)

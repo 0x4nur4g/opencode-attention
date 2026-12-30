@@ -382,7 +382,7 @@ function loadBundle(opts: HarnessOpts = {}) {
   if (!existsSync(INIT_JS)) throw new Error(`gui/init.js missing (waiting for bundle) at ${INIT_JS}`)
   const code = readFileSync(INIT_JS, "utf8")
   const server = new FakeServer()
-  const session = opts.session ?? { id: SESS, serverId: "local", directory: "/proj", title: "Session 1", busy: false, version: 1 }
+  let session: any = opts.session === null ? null : (opts.session ?? { id: SESS, serverId: "local", directory: "/proj", title: "Session 1", busy: false, version: 1 })
   if (opts.snapshot) server.snapshots.set(opts.snapshot.sessionID ?? SESS, opts.snapshot)
   const timers = new FakeTimers()
   const baseRealNow = Date.now()
@@ -449,7 +449,7 @@ function loadBundle(opts: HarnessOpts = {}) {
     Current: () => session,
     RoutedChanged: routedSig,
     Changed: sessionsSig,
-    Get: (id: string) => (id === session.id ? session : null),
+    Get: (id: string) => (id === session?.id ? session : null),
     List: () => [session],
   }
   const serversSig = new Sig()
@@ -481,12 +481,12 @@ function loadBundle(opts: HarnessOpts = {}) {
     Focus: (id: string) => { calls.tabsFocus.push(id) },
     Close: (_id: string) => {},
     Move: (_id: string, _i: number) => {},
-    List: () => [{ id: "tab-1", kind: "session", title: session.title, server: "local", directory: session.directory, sessionId: session.id, active: true }],
+    List: () => [{ id: "tab-1", kind: "session", title: session?.title ?? "", server: "local", directory: session?.directory ?? "", sessionId: session?.id ?? "", active: true }],
     Changed: tabsSig,
   }
   const ComposerSvc: any = {
     Focus: () => { calls.composerFocus++ },
-    Active: () => null, Directory: () => session.directory, Text: () => "", SetText: (_t: string) => {},
+    Active: () => null, Directory: () => session?.directory ?? "", Text: () => "", SetText: (_t: string) => {},
     InsertText: (_t: string) => {}, IsEmpty: () => true, Focused: () => false, Delivery: () => null,
     TextChanged: new Sig(), FocusChanged: new Sig(), Submitted: new Sig(), PickerChanged: new Sig(),
   }
@@ -653,7 +653,7 @@ function loadBundle(opts: HarnessOpts = {}) {
     if (maybePromise && typeof maybePromise.then === "function") await maybePromise
     await flushMicro()
     const panelProps = (over: any = {}) => ({
-      sessionId: session.id, directory: session.directory, active: true,
+      sessionId: session?.id ?? "", directory: session?.directory ?? "", active: true,
       placement: "side", width: 440, height: 800, ...over,
     })
     const viewFor = (props: any) => ({
@@ -663,7 +663,7 @@ function loadBundle(opts: HarnessOpts = {}) {
     const h: any = {
       ctx, server, timers, calls, panels, pills, commands, menuItems, services, logs,
       session,
-      setSession(s: any) { Object.assign(session, s); routedSig.Fire(session) },
+      setSession(s: any) { if (s === null) { session = null; routedSig.Fire(undefined); return } Object.assign(session, s); routedSig.Fire(session) },
       setSnapshot(snap: any) { server.snapshots.set(snap.sessionID ?? SESS, snap) },
       snapshot() { return server.snapshotFor(session.id) },
       render(over: any = {}) {
@@ -676,7 +676,7 @@ function loadBundle(opts: HarnessOpts = {}) {
       pill(over: any = {}) {
         const spec = [...pills.values()][0]
         if (!spec) return { view: null, spec: null, menuTexts: [] as string[] }
-        const props = { sessionId: session.id, directory: session.directory, ...over }
+        const props = { sessionId: session?.id ?? "", directory: session?.directory ?? "", ...over }
         const view = typeof spec.show === "function" ? spec.show(props) : null
         let menuTexts: string[] = []
         if (view && typeof spec.renderMenu === "function") {
@@ -731,7 +731,7 @@ describe("registration", () => {
     expect(panel.width).toBe(440)
     const toggle = h.commands.get("toggle")
     expect(toggle).toBeTruthy()
-    expect(toggle.bind).toBe("mod+shift+a")
+    expect(toggle.bind).toBe("mod+alt+a")
     const slashName = (c: any) => (typeof c?.slash === "string" ? c.slash : c?.slash?.name)
     expect(slashName(toggle)).toBe("attention")
     expect(slashName(h.commands.get("pause"))).toBe("attention-pause")
@@ -1488,6 +1488,57 @@ describe("review regressions", () => {
     expect(chat.Text()).toBe("draft in A")
     expect(h.texts().join("\n")).toContain("Confirm action")
     expect(h.server.callsFor("answer").length).toBe(0)
+  })
+
+  test("/attention-pause and /attention-resume with a session use its sessionID", async () => {
+    const h = await loadBundle({ snapshot: makeSnapshot({ open: [makeItem()] }) })
+    h.commands.get("pause").run()
+    await h.flush()
+    expect(h.server.callsFor("pause")[0].input).toMatchObject({ sessionID: SESS, action: "pause" })
+    h.commands.get("resume").run()
+    await h.flush()
+    expect(h.server.callsFor("pause")[1].input).toMatchObject({ sessionID: SESS, action: "resume" })
+  })
+
+  test("/attention-pause and /attention-resume without a session use 'global', no session toast", async () => {
+    const h = await loadBundle({ session: null })
+    h.commands.get("pause").run()
+    await h.flush()
+    expect(h.server.callsFor("pause")[0].input).toMatchObject({ sessionID: "global", action: "pause" })
+    h.commands.get("resume").run()
+    await h.flush()
+    expect(h.server.callsFor("pause")[1].input).toMatchObject({ sessionID: "global", action: "resume" })
+    expect(JSON.stringify(h.calls.toasts)).not.toContain("Open a session")
+  })
+
+  test("/attention works when the session is only known from panel render props", async () => {
+    const h = await loadBundle({ session: null })
+    h.render({ sessionId: SESS, directory: "/proj" })
+    h.commands.get("toggle").run()
+    await h.flush()
+    const last = h.calls.togglePanel[h.calls.togglePanel.length - 1]
+    expect(last?.options?.sessionId).toBe(SESS)
+    expect(JSON.stringify(h.calls.toasts)).not.toContain("Open a session to view its attention queue.")
+  })
+
+  test("/attention works when the session is only known from pill show props", async () => {
+    const h = await loadBundle({ session: null })
+    h.pill({ sessionId: SESS, directory: "/proj" })
+    h.commands.get("toggle").run()
+    await h.flush()
+    const last = h.calls.togglePanel[h.calls.togglePanel.length - 1]
+    expect(last?.options?.sessionId).toBe(SESS)
+    expect(JSON.stringify(h.calls.toasts)).not.toContain("Open a session to view its attention queue.")
+  })
+
+  test("/attention with no known session toggles without options, then toasts only if still closed", async () => {
+    const h = await loadBundle({ session: null })
+    h.commands.get("toggle").run()
+    await h.flush()
+    const last = h.calls.togglePanel[h.calls.togglePanel.length - 1]
+    expect(last?.id).toBe("main")
+    expect(last?.options).toBeUndefined()
+    expect(JSON.stringify(h.calls.toasts)).toContain("Send a first message in this session, then open Attention.")
   })
 
   test("duplicate pause clicks send one RPC", async () => {

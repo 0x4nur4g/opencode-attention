@@ -120,7 +120,7 @@ When inheriting from `explore`, the current session, or OpenCode's default model
 - Native Rune (Psychoscript) plugin: manifest at `gui/plugin.toml`, committed bundle at `gui/init.js` (rebuilt with `bun run build`); the package `exports` key `./gui-experimental` points at the manifest.
 - **Attention** side panel (Focus/Inbox, Decision/Discuss tabs, pause banner, pending-close Undo) + floating **ComposerPill** badge above the prompt whenever items are waiting.
 - Live arrivals toast, notify, and auto-open the panel per the configured options.
-- `/attention` or `mod+shift+a` toggles the panel; `/attention-pause` / `/attention-resume` control the global pause.
+- `/attention` or `mod+alt+a` toggles the panel; `/attention-pause` / `/attention-resume` control the global pause.
 - `ctx.options` and live behaviour are as configured in the plugin entry's `options` object (`notifyOnArrival`, `autoOpenPanel`, `autoCloseWhenEmpty`).
 
 ## Development

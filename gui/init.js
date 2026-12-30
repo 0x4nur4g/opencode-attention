@@ -276,6 +276,7 @@ function setup(ctx) {
   const trailing = new Set;
   const pauseExpiryDone = new Set;
   let activeRoute;
+  let lastKnownSession;
   let disposed = false;
   let nowMs = Date.now();
   let tickId;
@@ -319,7 +320,22 @@ function setup(ctx) {
     } catch {}
     return;
   };
-  const activeID = () => activeRoute?.sessionID ?? readRouted()?.sessionID;
+  const activeID = () => activeRoute?.sessionID ?? readRouted()?.sessionID ?? lastKnownSession?.sessionID;
+  function noteSession(sessionID, directory) {
+    if (!sessionID)
+      return;
+    let server;
+    try {
+      server = Servers.Current() ?? undefined;
+    } catch {}
+    const prev = routes.get(sessionID) ?? (lastKnownSession?.sessionID === sessionID ? lastKnownSession : undefined);
+    lastKnownSession = {
+      sessionID,
+      directory: directory || prev?.directory,
+      server: server ?? prev?.server
+    };
+    routes.set(sessionID, lastKnownSession);
+  }
   const routeFor = (sid) => {
     const known = routes.get(sid);
     if (known)
@@ -760,6 +776,14 @@ function setup(ctx) {
       fire();
     });
   } catch {}
+  if (!activeRoute) {
+    const initial = readRouted();
+    if (initial) {
+      activeRoute = initial;
+      routes.set(initial.sessionID, initial);
+      refresh(initial.sessionID);
+    }
+  }
   try {
     Server.Connected.Connect(() => {
       const act = activeID();
@@ -1174,6 +1198,7 @@ function setup(ctx) {
   function renderPanel(_view, props) {
     changed.Version();
     const sid = props.sessionId;
+    noteSession(sid, props.directory);
     if (!sid) {
       return ui.col({ w: "full", px: 12, py: 10 }, [text("Open a session to view its attention queue.", "text-muted")]);
     }
@@ -1256,6 +1281,7 @@ function setup(ctx) {
     show: (props) => {
       changed.Version();
       const sid = props.sessionId;
+      noteSession(sid, props.directory);
       if (!sid)
         return null;
       const snap = snapshots.get(sid);
@@ -1308,6 +1334,7 @@ function setup(ctx) {
     },
     run: (props) => {
       const sid = props.sessionId;
+      noteSession(sid, props.directory);
       if (!sid)
         return;
       const snap = snapshots.get(sid);
@@ -1324,18 +1351,23 @@ function setup(ctx) {
   ctx.AddCommand({
     id: "toggle",
     title: "Toggle Attention panel",
-    bind: "mod+shift+a",
+    bind: "mod+alt+a",
     slash: { name: "attention" },
     section: "session",
     run: () => {
       const sid = commandSession();
-      if (!sid) {
-        toast("Open a session to view its attention queue.", "warning");
-        return;
-      }
       try {
-        Layout.TogglePanel("main", { sessionId: sid });
+        Layout.TogglePanel("main", sid ? { sessionId: sid } : undefined);
       } catch {}
+      if (!sid) {
+        let ps;
+        try {
+          ps = Layout.PanelState("main");
+        } catch {}
+        if (ps === "closed") {
+          toast("Send a first message in this session, then open Attention.", "warning");
+        }
+      }
     }
   });
   ctx.AddCommand({
@@ -1344,12 +1376,7 @@ function setup(ctx) {
     slash: { name: "attention-pause" },
     section: "session",
     run: () => {
-      const sid = commandSession();
-      if (!sid) {
-        toast("Open a session to pause Attention.", "warning");
-        return;
-      }
-      pauseFlow(sid, "pause");
+      pauseFlow(commandSession() ?? "global", "pause");
     }
   });
   ctx.AddCommand({
@@ -1358,12 +1385,7 @@ function setup(ctx) {
     slash: { name: "attention-resume" },
     section: "session",
     run: () => {
-      const sid = commandSession();
-      if (!sid) {
-        toast("Open a session to resume Attention.", "warning");
-        return;
-      }
-      pauseFlow(sid, "resume");
+      pauseFlow(commandSession() ?? "global", "resume");
     }
   });
   ctx.AddMenuItem({
@@ -1377,11 +1399,5 @@ function setup(ctx) {
       } catch {}
     }
   });
-  const initial = readRouted();
-  if (initial) {
-    activeRoute = initial;
-    routes.set(initial.sessionID, initial);
-    refresh(initial.sessionID);
-  }
 }
 module.exports = plugin.defineWindow(setup);
