@@ -1,0 +1,24 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "Preserve",
+    "moduleResolution": "Bundler",
+    "jsx": "react",
+    "jsxFactory": "__rune_jsx",
+    "jsxFragmentFactory": "__rune_frag",
+    "allowJs": true,
+    "checkJs": false,
+    "noEmit": true,
+    "strict": true,
+    "skipLibCheck": true,
+    "lib": ["ES2022"],
+    "types": [],
+    "paths": {
+      "@opencode/plugin": ["./node_modules/@opencode/plugin/gui-experimental/types/plugin.d.ts"],
+      "@opencode/ui": ["./node_modules/@opencode/plugin/gui-experimental/types/ui.d.ts"],
+      "@rune/ui": ["./node_modules/@opencode/plugin/gui-experimental/types/ui.d.ts"]
+    }
+  },
+  "files": ["./node_modules/@opencode/plugin/gui-experimental/opencode.d.ts"],
+  "include": ["src/gui/**/*.ts", "src/gui/**/*.tsx", "src/gui/**/*.d.ts"]
+}

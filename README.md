@@ -116,16 +116,19 @@ When inheriting from `explore`, the current session, or OpenCode's default model
   - `f`: toggle fullscreen
   - `Esc`: step back (DISCUSS input → closed view → Inbox → close panel)
 
-### Desktop GUI (`./gui-experimental`)
-- Pinned **Attention** side panel tab + floating **ComposerPill** badge above the prompt whenever items are waiting.
-- `/attention` or `mod+shift+a` toggles the panel.
+### Desktop GUI (`./gui-experimental` → `gui/plugin.toml`)
+- Native Rune (Psychoscript) plugin: manifest at `gui/plugin.toml`, committed bundle at `gui/init.js` (rebuilt with `bun run build`); the package `exports` key `./gui-experimental` points at the manifest.
+- **Attention** side panel (Focus/Inbox, Decision/Discuss tabs, pause banner, pending-close Undo) + floating **ComposerPill** badge above the prompt whenever items are waiting.
+- Live arrivals toast, notify, and auto-open the panel per the configured options.
+- `/attention` or `mod+shift+a` toggles the panel; `/attention-pause` / `/attention-resume` control the global pause.
+- `ctx.options` and live behaviour are as configured in the plugin entry's `options` object (`notifyOnArrival`, `autoOpenPanel`, `autoCloseWhenEmpty`).
 
 ## Development
 
 ```bash
 bun install
 bun run typecheck
-bun run build
+bun run build   # rebuilds the committed gui/init.js bundle
 bun test
 ```
 

@@ -7,7 +7,7 @@ import { useRenderer } from "@opentui/solid"
 import { For, Show, createEffect, createSignal, onCleanup, untrack, type Accessor, type JSX } from "solid-js"
 import { createStore } from "solid-js/store"
 import { STARTER_PROMPTS, threadFor } from "./chat.js"
-import { isRiskyOption, successor } from "./queue.js"
+import { displayOptionLabel, isRiskyOption, successor } from "./queue.js"
 import { AttentionRpc, subscribeChanged } from "./rpc.js"
 import type {
   ChatMessage,
@@ -270,10 +270,6 @@ function readChangedEvent(value: unknown): ChangedEvent | undefined {
     ...(typeof value.urgency === "string" ? { urgency: value.urgency } : {}),
     ...(typeof value.kind === "string" ? { kind: value.kind } : {}),
   }
-}
-
-function displayOptionLabel(option: string, isRecommended: boolean): string {
-  return isRecommended ? option.replace(/\s*(?:\(recommended\)|\[recommended\])\s*$/i, "").trimEnd() : option
 }
 
 const errorMessage = (error: unknown): string => {

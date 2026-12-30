@@ -217,6 +217,10 @@ export function focusIndex(items: readonly QueueItem[], focusedID: string): numb
   return at >= 0 ? at : 0
 }
 
+export function displayOptionLabel(option: string, isRecommended: boolean): string {
+  return isRecommended ? option.replace(/\s*(?:\(recommended\)|\[recommended\])\s*$/i, "").replace(/\s+$/, "") : option
+}
+
 export const isRiskyOption = (option: string): boolean =>
   /^\s*(delete|drop|remove|purge|destroy|reset|force)\b/i.test(option) ||
   /\b(remote|force|production|prod|irreversible)\b/i.test(option)

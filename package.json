@@ -21,23 +21,23 @@
     ".": "./src/index.ts",
     "./tui": "./src/tui.tsx",
     "./rpc": "./src/rpc.ts",
-    "./gui-experimental": "./dist/gui-experimental.cjs"
+    "./gui-experimental": "./gui/plugin.toml"
   },
   "files": [
     "src",
-    "dist/gui-experimental.cjs",
+    "gui",
     "README.md",
     "LICENSE"
   ],
   "scripts": {
-    "build:gui": "vite build",
+    "build:gui": "bun build --target=browser --format=cjs --external='@opencode/*' --external='@rune/*' --outfile=gui/init.js src/gui/index.ts",
     "build": "bun run build:gui",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.gui.json",
     "test": "bun test",
-    "prepublishOnly": "bun run typecheck && bun test && bun run build"
+    "prepublishOnly": "bun run typecheck && bun run build && bun test"
   },
   "dependencies": {
-    "@opencode/plugin": "2.4.0"
+    "@opencode/plugin": "2.6.7"
   },
   "peerDependencies": {
     "@opentui/core": ">=0.9.4",
@@ -51,8 +51,6 @@
     "@types/bun": "^1.3.0",
     "@types/node": "^22.0.0",
     "solid-js": "^1.9.9",
-    "typescript": "^5.7.0",
-    "vite": "^7.0.0",
-    "vite-plugin-solid": "^2.11.0"
+    "typescript": "^5.7.0"
   }
 }
