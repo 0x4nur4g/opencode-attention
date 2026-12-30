@@ -164,6 +164,7 @@ export class AttentionStore {
           ...(typeof raw.originAgent === "string" ? { originAgent: raw.originAgent } : {}),
           ...(typeof raw.projectID === "string" ? { projectID: raw.projectID } : {}),
           ...(typeof raw.directory === "string" ? { directory: raw.directory } : {}),
+          ...(typeof raw.canonical === "string" ? { canonical: raw.canonical } : {}),
           kind: raw.kind ?? "decision",
           urgency: raw.urgency ?? "normal",
           title: raw.title,

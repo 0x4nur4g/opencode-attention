@@ -84,6 +84,7 @@ function parseQueueItem(value: unknown): QueueItem | undefined {
   if (typeof value.originAgent === "string") item.originAgent = value.originAgent
   if (typeof value.projectID === "string") item.projectID = value.projectID
   if (typeof value.directory === "string") item.directory = value.directory
+  if (typeof value.canonical === "string") item.canonical = value.canonical
   if (typeof value.impact === "string") item.impact = value.impact
   if (typeof value.reversible === "boolean") item.reversible = value.reversible
   if (

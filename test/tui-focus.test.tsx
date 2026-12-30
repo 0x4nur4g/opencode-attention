@@ -1505,6 +1505,49 @@ describe("TUI attention focus return", () => {
     }
   })
 
+  test("posted arrival for a previously-viewed foreign session stays silent", async () => {
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "mine", title: "Mine" })],
+      panelSessionID: "s-foreign",
+    })
+    try {
+      h.emitChanged({
+        sessionID: "s-foreign",
+        reason: "posted",
+        itemID: "foreign",
+        title: "Foreign arrival",
+        urgency: "blocking",
+      })
+      await Bun.sleep(60)
+      await h.tr.renderOnce()
+      expect(h.toasts).toHaveLength(0)
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("posted arrival for a new same-project sibling session toasts", async () => {
+    const h = await mountHarness({
+      initialOpen: [makeItem({ id: "mine", title: "Mine" })],
+      panelOpen: false,
+      otherSessions: [{ sessionID: "s-sibling", title: "Sibling", openCount: 1, blockingCount: 0 }],
+    })
+    try {
+      h.emitChanged({
+        sessionID: "s-sibling",
+        reason: "posted",
+        itemID: "sib",
+        title: "Sibling arrival",
+        urgency: "normal",
+      })
+      await Bun.sleep(60)
+      await h.tr.renderOnce()
+      expect(h.toasts.some((t: any) => String(t.message ?? "").includes("Sibling arrival"))).toBe(true)
+    } finally {
+      h.dispose()
+    }
+  })
+
   test("posted arrival for an unknown (other-project) session does not toast or open", async () => {
     const h = await mountHarness({
       initialOpen: [makeItem({ id: "mine", title: "Mine" })],

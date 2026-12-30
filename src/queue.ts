@@ -37,6 +37,7 @@ export interface NewItemInput {
   originAgent?: string
   projectID?: string
   directory?: string
+  canonical?: string
   kind?: string
   urgency?: string
   title: string
@@ -119,6 +120,7 @@ export function validateNewItem(input: NewItemInput, now: number): ValidatedItem
       ...(input.originAgent ? { originAgent: input.originAgent } : {}),
       ...(typeof input.projectID === "string" && input.projectID.trim() ? { projectID: input.projectID.trim() } : {}),
       ...(typeof input.directory === "string" && input.directory.trim() ? { directory: input.directory.trim() } : {}),
+      ...(typeof input.canonical === "string" && input.canonical.trim() ? { canonical: input.canonical.trim() } : {}),
       kind,
       urgency,
       title: clip(title, MAX_TITLE),
@@ -228,21 +230,28 @@ export function displayOptionLabel(option: string, isRecommended: boolean): stri
 export interface ProjectIdentity {
   projectID?: string
   directory?: string
+  canonical?: string
 }
 
 /**
  * Same-project test for cross-session scoping: when both sides carry a real
- * (non-"global") project id, ids decide; otherwise directories decide.
- * Anything undeterminable is not the same project.
+ * (non-"global") project id, ids must match or both canonical (main worktree)
+ * folders must match; otherwise directories decide. Anything undeterminable
+ * is not the same project.
  */
 export function isSameProject(current: ProjectIdentity, candidate: ProjectIdentity): boolean {
+  const norm = (d: string): string => d.replace(/\/+$/, "") || "/"
   const curID = typeof current.projectID === "string" ? current.projectID.trim() : ""
   const candID = typeof candidate.projectID === "string" ? candidate.projectID.trim() : ""
-  if (curID && candID && curID !== "global" && candID !== "global") return curID === candID
+  if (curID && candID && curID !== "global" && candID !== "global") {
+    if (curID === candID) return true
+    const curCanon = typeof current.canonical === "string" ? current.canonical.trim() : ""
+    const candCanon = typeof candidate.canonical === "string" ? candidate.canonical.trim() : ""
+    return curCanon !== "" && candCanon !== "" && norm(curCanon) === norm(candCanon)
+  }
   const curDir = typeof current.directory === "string" ? current.directory.trim() : ""
   const candDir = typeof candidate.directory === "string" ? candidate.directory.trim() : ""
   if (!curDir || !candDir) return false
-  const norm = (d: string): string => d.replace(/\/+$/, "") || "/"
   return norm(curDir) === norm(candDir)
 }
 

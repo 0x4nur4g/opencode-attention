@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { resolveOptions, setupAttention, STALE_OTHER_MS } from "../src/index.js"
 import { DiscussRunner, resolveFastModel, stripHeavyVariant } from "../src/discuss.js"
@@ -623,6 +623,77 @@ describe("opencode-attention server plugin", () => {
       await env.rpcHandlers.pause!({ sessionID: "ses_a1", action: "pause" }, {})
       const snapB2 = (await env.rpcHandlers.snapshot!({ sessionID: "ses_b1" }, {})) as SessionSnapshot
       expect(snapB2.pause).not.toBeNull()
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("linked worktrees with different project ids group by canonical folder", async () => {
+    const queueDir = makeTempDir()
+    const mainRepo = join(queueDir, "main-repo")
+    const wtRepo = join(queueDir, "wt-repo")
+    const otherRepo = join(queueDir, "other-repo")
+    mkdirSync(join(mainRepo, ".git", "worktrees", "wt1"), { recursive: true })
+    writeFileSync(join(mainRepo, ".git", "worktrees", "wt1", "commondir"), "../..\n")
+    mkdirSync(wtRepo, { recursive: true })
+    writeFileSync(join(wtRepo, ".git"), `gitdir: ${join(mainRepo, ".git", "worktrees", "wt1")}\n`)
+    mkdirSync(join(otherRepo, ".git"), { recursive: true })
+
+    const seed = createMockContext({
+      queueDir,
+      sessions: {
+        ses_main: { id: "ses_main", title: "Main", projectID: "id-main", directory: mainRepo },
+        ses_wt: { id: "ses_wt", title: "Worktree", projectID: "id-wt", directory: wtRepo },
+        ses_other: { id: "ses_other", title: "Other", projectID: "id-other", directory: otherRepo },
+        ses_wtdel: { id: "ses_wtdel", title: "WT deleted", projectID: "id-wtdel", directory: wtRepo },
+      },
+    })
+    const cleanupSeed = await setupAttention(seed.ctx)
+    try {
+      const post = seed.tools.get("attention_post")
+      for (const [sessionID, id] of [
+        ["ses_main", "main-item"],
+        ["ses_wt", "wt-item"],
+        ["ses_other", "other-item"],
+        ["ses_wtdel", "wtdel-item"],
+      ]) {
+        await post.execute(
+          { id, title: `Question ${id}`, plainSummary: "Choose.", options: ["A", "B"] },
+          { sessionID, agent: "build" },
+        )
+      }
+      const wtItem = JSON.parse(readFileSync(join(queueDir, "ses_wt", "wt-item.json"), "utf8"))
+      expect(wtItem.canonical).toBe(realpathSync(mainRepo))
+      const delPath = join(queueDir, "ses_wtdel", "wtdel-item.json")
+      const delItem = JSON.parse(readFileSync(delPath, "utf8"))
+      const old = Date.now() - STALE_OTHER_MS - 1
+      writeFileSync(delPath, JSON.stringify({ ...delItem, createdAt: old, updatedAt: old }))
+    } finally {
+      await cleanupSeed()
+    }
+
+    const env = createMockContext({
+      queueDir,
+      sessions: {
+        ses_main: { id: "ses_main", title: "Main", projectID: "id-main", directory: mainRepo },
+        ses_wt: { id: "ses_wt", title: "Worktree", projectID: "id-wt", directory: wtRepo },
+        ses_other: { id: "ses_other", title: "Other", projectID: "id-other", directory: otherRepo },
+      },
+    })
+    const cleanup = await setupAttention(env.ctx)
+    try {
+      const snap = (await env.rpcHandlers.snapshot!({ sessionID: "ses_main" }, {})) as SessionSnapshot
+      expect(snap.otherSessions.map((s) => s.sessionID)).toEqual(["ses_wt"])
+      expect(snap.staleOtherCount).toBe(1)
+      // Removed worktree folder: the deleted session still groups by its stored canonical.
+      rmSync(wtRepo, { recursive: true, force: true })
+      const result = await env.rpcHandlers.clearStale!({ sessionID: "ses_main" }, {})
+      expect(result).toEqual({ cleared: 1 })
+      const statusOf = (sessionID: string, id: string) =>
+        JSON.parse(readFileSync(join(queueDir, sessionID, `${id}.json`), "utf8")).status
+      expect(statusOf("ses_wtdel", "wtdel-item")).toBe("withdrawn")
+      expect(statusOf("ses_wt", "wt-item")).toBe("open")
+      expect(statusOf("ses_other", "other-item")).toBe("open")
     } finally {
       await cleanup()
     }

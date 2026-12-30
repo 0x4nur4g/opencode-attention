@@ -7,7 +7,7 @@ import { useRenderer } from "@opentui/solid"
 import { For, Show, createEffect, createSignal, onCleanup, untrack, type Accessor, type JSX } from "solid-js"
 import { createStore } from "solid-js/store"
 import { STARTER_PROMPTS, threadFor } from "./chat.js"
-import { displayOptionLabel, isRiskyOption, successor } from "./queue.js"
+import { displayOptionLabel, isRiskyOption, isSameProject, successor } from "./queue.js"
 import { AttentionRpc, subscribeChanged } from "./rpc.js"
 import type {
   ChatMessage,
@@ -84,6 +84,7 @@ function readItem(value: unknown): QueueItem | undefined {
     ...(typeof value.originAgent === "string" ? { originAgent: value.originAgent } : {}),
     ...(typeof value.projectID === "string" ? { projectID: value.projectID } : {}),
     ...(typeof value.directory === "string" ? { directory: value.directory } : {}),
+    ...(typeof value.canonical === "string" ? { canonical: value.canonical } : {}),
     kind,
     urgency,
     title,
@@ -2732,7 +2733,7 @@ export default Plugin.define({
       }
     }
 
-    const unsubscribeChanged = subscribeChanged(rpc.events, (event) => {
+    const unsubscribeChanged = subscribeChanged(rpc.events, async (event) => {
       const change = readChangedEvent(event.data)
       if (!change || disposed) return
       if (event.location) locationsBySession.set(change.sessionID, event.location)
@@ -2780,12 +2781,52 @@ export default Plugin.define({
           state.snapshots[routeSessionID]?.sessionID === change.sessionID)
           ? routeSessionID
           : undefined
-      // Scope arrivals to sessions this panel knows; the server already scopes
-      // otherSessions to the current project, so foreign-project arrivals stay silent.
-      const knownSession =
-        routedTargetID !== undefined ||
-        state.snapshots[change.sessionID] !== undefined ||
-        Object.values(state.snapshots).some((s) => s.otherSessions.some((o) => o.sessionID === change.sessionID))
+      // Scope arrivals to the project this TUI is showing now (the routed session,
+      // else its own location). A brand-new sibling session is discovered by
+      // refreshing the routed snapshot: the server only lists same-project
+      // sessions in otherSessions. Undeterminable stays silent.
+      let knownSession = routedTargetID !== undefined
+      if (!knownSession) {
+        const targetID = routeSessionID ?? currentVisibleID
+        if (targetID) {
+          await refreshSnapshot(targetID).catch(() => undefined)
+          knownSession =
+            state.snapshots[targetID]?.otherSessions.some((o) => o.sessionID === change.sessionID) ?? false
+        }
+      }
+      if (!knownSession && !routeSessionID) {
+        try {
+          const info = context.data?.session?.get?.(change.sessionID) as
+            | { projectID?: unknown; directory?: unknown; location?: { directory?: unknown } }
+            | undefined
+          const candPID = typeof info?.projectID === "string" ? info.projectID : undefined
+          const candDir =
+            typeof info?.location?.directory === "string"
+              ? info.location.directory
+              : typeof info?.directory === "string"
+                ? info.directory
+                : undefined
+          if (candPID || candDir) {
+            const proj = candPID
+              ? (context.data?.project?.get?.(candPID) as { canonical?: string } | undefined)
+              : undefined
+            const locDir = (context.location as { directory?: string } | undefined)?.directory
+            const ownProj = locDir
+              ? (
+                  context.data?.project?.list?.() as
+                    | Array<{ id?: string; directory?: string; canonical?: string }>
+                    | undefined
+                )?.find((pr) => pr?.directory === locDir || pr?.canonical === locDir)
+              : undefined
+            knownSession = isSameProject(
+              { projectID: ownProj?.id, directory: locDir, canonical: ownProj?.canonical },
+              { projectID: candPID, directory: candDir, canonical: proj?.canonical },
+            )
+          }
+        } catch {
+          knownSession = false
+        }
+      }
       const alreadyFocused =
         panel?.name === PANEL_NAME &&
         panel.sessionID === panelFocusID &&

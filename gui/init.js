@@ -79,6 +79,8 @@ function parseQueueItem(value) {
     item.projectID = value.projectID;
   if (typeof value.directory === "string")
     item.directory = value.directory;
+  if (typeof value.canonical === "string")
+    item.canonical = value.canonical;
   if (typeof value.impact === "string")
     item.impact = value.impact;
   if (typeof value.reversible === "boolean")

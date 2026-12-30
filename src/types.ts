@@ -14,6 +14,8 @@ export interface QueueItem {
   projectID?: string
   /** Directory of the posting session, for scoping when no project id is available. */
   directory?: string
+  /** Canonical (main worktree) folder of the posting session's project, for grouping linked worktrees whose project ids differ. */
+  canonical?: string
   kind: ItemKind
   urgency: ItemUrgency
   /** One-line question or attention headline. */

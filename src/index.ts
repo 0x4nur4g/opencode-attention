@@ -1,3 +1,5 @@
+import { statSync, readFileSync, realpathSync } from "node:fs"
+import { basename, dirname, join, resolve } from "node:path"
 import { Plugin } from "@opencode/plugin"
 import type { AttentionOptions, ChatMessage, PauseState, PendingClose, QueueItem, ResolvedOptions, SessionSnapshot } from "./types.js"
 import { parseModelSpec } from "./types.js"
@@ -50,6 +52,7 @@ interface SessionMeta {
   title?: string
   projectID?: string
   directory?: string
+  canonical?: string
 }
 
 /** Project identity from a live session info object (projectID + directory/location.directory). */
@@ -69,6 +72,71 @@ function identityFromInfo(info: unknown): ProjectIdentity {
     ...(projectID ? { projectID } : {}),
     ...(directory ? { directory } : {}),
   }
+}
+
+const realNorm = (path: string): string => {
+  let out = path
+  try {
+    out = realpathSync(path)
+  } catch {
+    // keep the unresolved path
+  }
+  return out.replace(/\/+$/, "") || "/"
+}
+
+/**
+ * Canonical (main worktree) folder for a session directory, derived from the
+ * filesystem only: walk up to the first .git; a directory means that folder,
+ * a file (linked worktree) is followed through gitdir:/commondir to the main
+ * repo folder. No .git found -> the directory itself; read errors -> undefined.
+ */
+function canonicalFromDirectory(directory: string): string | undefined {
+  try {
+    let dir = directory
+    for (;;) {
+      const gitPath = join(dir, ".git")
+      let isDir = false
+      let isFile = false
+      try {
+        const st = statSync(gitPath)
+        isDir = st.isDirectory()
+        isFile = st.isFile()
+      } catch (err) {
+        if ((err as { code?: unknown })?.code !== "ENOENT") return undefined
+      }
+      if (isDir) return realNorm(dir)
+      if (isFile) {
+        const match = /^gitdir:\s*(.+)$/m.exec(readFileSync(gitPath, "utf8"))
+        if (!match?.[1]) return undefined
+        const gp = match[1].trim()
+        const gitdir = gp.startsWith("/") ? gp : resolve(dir, gp)
+        let common: string | undefined
+        try {
+          const cd = readFileSync(join(gitdir, "commondir"), "utf8").trim()
+          if (cd) common = cd.startsWith("/") ? cd : resolve(gitdir, cd)
+        } catch {
+          // no commondir file: fall back to the gitdir path shape
+        }
+        if (common) return realNorm(basename(common) === ".git" ? dirname(common) : common)
+        const marker = ["/.git/worktrees/", "/.git/modules/"]
+          .map((m) => gitdir.indexOf(m))
+          .filter((i) => i > 0)
+          .sort((a, b) => a - b)[0]
+        return realNorm(marker !== undefined ? gitdir.slice(0, marker) : dirname(gitdir))
+      }
+      const parent = dirname(dir)
+      if (parent === dir) return realNorm(directory)
+      dir = parent
+    }
+  } catch {
+    return undefined
+  }
+}
+
+const withCanonical = (identity: ProjectIdentity): ProjectIdentity => {
+  if (identity.canonical || !identity.directory) return identity
+  const canonical = canonicalFromDirectory(identity.directory)
+  return canonical ? { ...identity, canonical } : identity
 }
 
 function formatSubagentForRoot(messageText: string, originAgent?: string): string {
@@ -242,6 +310,7 @@ export async function setupAttention(ctx: ServerContext) {
         (timeObj?.archived !== undefined && timeObj.archived !== null)
       const title = typeof infoObj.title === "string" ? infoObj.title.trim() : ""
       const identity = identityFromInfo(info)
+      const canonical = identity.directory ? canonicalFromDirectory(identity.directory) : undefined
       const meta: SessionMeta = {
         fetchedAt: now,
         exists: true,
@@ -249,6 +318,7 @@ export async function setupAttention(ctx: ServerContext) {
         ...(title ? { title } : {}),
         ...(identity.projectID ? { projectID: identity.projectID } : {}),
         ...(identity.directory ? { directory: identity.directory } : {}),
+        ...(identity.directory && canonical ? { canonical } : {}),
       }
       sessionMetaCache.set(sessionID, meta)
       if (title) store.setSessionTitle(sessionID, title)
@@ -260,20 +330,27 @@ export async function setupAttention(ctx: ServerContext) {
     }
   }
 
-  /** Identity of a session (live info first, then this server's ctx.location). */
+  /** Identity of a session: live root session info first; ctx.location only when it gives nothing. */
   async function currentIdentity(sessionID: string): Promise<ProjectIdentity> {
     try {
-      const identity = identityFromInfo(await ctx.session.get({ sessionID }))
+      const identity = withCanonical(identityFromInfo(await ctx.session.get({ sessionID })))
       if (identity.projectID || identity.directory) return identity
     } catch {
       // fall back to ctx.location below
     }
-    const loc = (ctx as { location?: { directory?: unknown; project?: { id?: unknown } } }).location
+    const loc = (
+      ctx as { location?: { directory?: unknown; project?: { id?: unknown; canonical?: unknown } } }
+    ).location
     const projectID = typeof loc?.project?.id === "string" && loc.project.id.trim() ? loc.project.id.trim() : undefined
     const directory = typeof loc?.directory === "string" && loc.directory.trim() ? loc.directory.trim() : undefined
+    const canonical =
+      typeof loc?.project?.canonical === "string" && loc.project.canonical.trim()
+        ? loc.project.canonical.trim()
+        : undefined
     return {
       ...(projectID ? { projectID } : {}),
       ...(directory ? { directory } : {}),
+      ...(canonical ? { canonical } : {}),
     }
   }
 
@@ -302,11 +379,24 @@ export async function setupAttention(ctx: ServerContext) {
       // Scope to the current project: live identity first, then identity stored on
       // the candidate's queue items. Foreign or undeterminable sessions are excluded
       // from both the active list and the stale set (so clearStale never touches them).
-      const storedItem = store.listOpen(candidate.sessionID).find((i) => i.projectID || i.directory)
-      const candidateIdentity: ProjectIdentity = {
-        projectID: meta.projectID ?? storedItem?.projectID,
-        directory: meta.directory ?? storedItem?.directory,
+      const storedItem = store.listOpen(candidate.sessionID).find(
+        (i) => i.projectID || i.directory || i.canonical,
+      )
+      const liveIdentity: ProjectIdentity = {
+        projectID: meta.projectID,
+        directory: meta.directory,
+        canonical: meta.canonical,
       }
+      const candidateIdentity: ProjectIdentity =
+        liveIdentity.projectID || liveIdentity.directory
+          ? liveIdentity
+          : {
+              projectID: storedItem?.projectID,
+              directory: storedItem?.directory,
+              canonical:
+                storedItem?.canonical ??
+                (storedItem?.directory ? canonicalFromDirectory(storedItem.directory) : undefined),
+            }
       if (!isSameProject(current, candidateIdentity)) continue
       if (!meta.exists || meta.archived || now - (candidate.lastActivityAt ?? 0) > maxAgeMs) {
         staleOtherCount += candidate.openCount
@@ -980,6 +1070,7 @@ export async function setupAttention(ctx: ServerContext) {
             originAgent: isChild ? (toolCtx.agent || agent || "subagent") : undefined,
             projectID: postIdentity.projectID,
             directory: postIdentity.directory,
+            canonical: postIdentity.canonical,
             kind: typeof input.kind === "string" ? input.kind : undefined,
             urgency: typeof input.urgency === "string" ? input.urgency : undefined,
             title: String(input.title ?? ""),
@@ -1329,6 +1420,7 @@ export async function setupAttention(ctx: ServerContext) {
           rootSessionID: rootID,
           projectID: catchIdentity.projectID,
           directory: catchIdentity.directory,
+          canonical: catchIdentity.canonical,
           kind: caught.kind,
           urgency: caught.urgency,
           title: caught.title,
