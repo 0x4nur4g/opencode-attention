@@ -637,10 +637,54 @@ function setup(ctx: WindowContext): void {
   const kindLabel = (kind: string): string => kind.toUpperCase()
   const urgencyColor = (u: string): SemanticToken =>
     u === "blocking" ? "status-danger" : u === "normal" ? "status-warning" : "text-muted"
+  // Display-only soft break: insert a space every 40 chars inside long unspaced tokens
+  // so they can wrap (no break-word prop exists). Never applied to strings sent over RPC or markdown.
+  const softBreak = (str: string): string =>
+    str.replace(/\S{40,}/g, (m) => m.replace(/(.{40})/g, "$1 ").replace(/\s+$/, ""))
   const text = (s: string, color: SemanticToken = "text-base", weight?: FontWeight, size = 13): UiNode =>
-    ui.text(s, { size, weight, color, wrap: true })
+    ui.text(softBreak(s), { size, weight, color, wrap: true, shrink: true, minW: 0 })
   const btn = (label: string, onPress: () => void, opts?: UiButtonProps): UiNode =>
     ui.button({ text: label, size: "small", variant: "neutral", ...opts, onPress })
+
+  // Full-width clickable wrapping row for long labels (ui.button cannot wrap).
+  // Optional fixed gutter ("[n] ★" / "[n] !" / "[a]") + growing/shrinking wrapping label.
+  const cardRow = (
+    key: string,
+    gutter: string,
+    label: string,
+    onPress: () => void,
+    opts?: { disabled?: boolean; fill?: SemanticToken; gutterColor?: SemanticToken; labelColor?: SemanticToken; labelWeight?: FontWeight },
+  ): UiNode =>
+    ui.row(
+      {
+        key,
+        w: "full",
+        fill: opts?.fill ?? "surface-1",
+        hover: "surface-hover",
+        press: "surface-press",
+        radius: 8,
+        px: 10,
+        py: 8,
+        gap: 8,
+        align: "start",
+        disabled: opts?.disabled,
+        onPress,
+      },
+      [
+        ...(gutter
+          ? [ui.text(gutter, { size: 13, color: opts?.gutterColor ?? "text-muted", w: 38, minW: 38, shrink: false })]
+          : []),
+        ui.text(softBreak(label), {
+          size: 13,
+          weight: opts?.labelWeight,
+          color: opts?.labelColor ?? "text-base",
+          wrap: true,
+          grow: 1,
+          minW: 0,
+          shrink: true,
+        }),
+      ],
+    )
 
   function moveFocus(sid: string, dir: -1 | 1): void {
     const snap = snapshots.get(sid)
@@ -730,7 +774,7 @@ function setup(ctx: WindowContext): void {
         (typeof m.seconds === "number" ? ` · ${m.seconds.toFixed(1)}s` : "")
       const nodes: UiNode[] = [text(head, "text-interactive", "bold")]
       if (m.checked && m.checked.length > 0) nodes.push(text(`Checked: ${m.checked.join(" · ")}`, "text-muted", undefined, 12))
-      nodes.push(ui.markdown({ source: m.text, w: "full" }))
+      nodes.push(ui.markdown({ source: m.text, w: "full", minW: 0 }))
       return ui.col({ key: m.id, w: "full", fill: "surface-1", radius: 8, px: 10, py: 6, gap: 4 }, nodes)
     }
     const head = `Sent to session · ${
@@ -755,7 +799,7 @@ function setup(ctx: WindowContext): void {
         ui.rich(
           [
             { text: "Impact: ", color: "status-warning" },
-            { text: item.impact, color: "text-muted" },
+            { text: softBreak(item.impact), color: "text-muted" },
           ],
           { size: 13, wrap: true },
         ),
@@ -780,9 +824,9 @@ function setup(ctx: WindowContext): void {
           text("Confirm action", "status-danger", "bold"),
           text(`Choice: ${confirm.answer}`),
         ]
-        if (item.impact) cNodes.push(ui.rich([{ text: "Impact: ", color: "status-warning" }, { text: item.impact, color: "text-muted" }], { size: 13, wrap: true }))
+        if (item.impact) cNodes.push(ui.rich([{ text: "Impact: ", color: "status-warning" }, { text: softBreak(item.impact), color: "text-muted" }], { size: 13, wrap: true }))
         cNodes.push(
-          ui.row({ gap: 8, align: "center" }, [
+          ui.row({ gap: 8, align: "center", wrap: true, w: "full" }, [
             btn(
               "Confirm",
               () => {
@@ -808,11 +852,11 @@ function setup(ctx: WindowContext): void {
           const ackAnswer = item.options[0] ?? "Acknowledge"
           const ackLabel = displayOptionLabel(ackAnswer, item.recommended === 0)
           nodes.push(
-            btn(`${ackLabel} (silent)`, () => void answerFlow(sid, item, ackAnswer, false, false), {
-              key: "ack",
-              variant: "primary",
-              w: "full",
+            cardRow("ack", "[a]", `${ackLabel} (silent)`, () => void answerFlow(sid, item, ackAnswer, false, false), {
               disabled: busyItem,
+              fill: "accent-subtle",
+              gutterColor: "accent",
+              labelWeight: "semibold",
             }),
           )
         }
@@ -826,16 +870,18 @@ function setup(ctx: WindowContext): void {
             return
           }
           const risky = isRiskyOption(option)
-          const label = `${recommended ? "★ " : risky ? "! " : ""}${displayOptionLabel(option, recommended)}`
           nodes.push(
-            btn(
-              label,
+            cardRow(
+              `opt-${idx}`,
+              `[${idx + 1}]${recommended ? " ★" : risky ? " !" : ""}`,
+              displayOptionLabel(option, recommended),
               () => void answerFlow(sid, item, option, false, false),
               {
-                key: `opt-${idx}`,
-                variant: recommended ? "primary" : risky ? "danger" : "neutral",
-                w: "full",
                 disabled: busyItem,
+                fill: recommended ? "accent-subtle" : undefined,
+                gutterColor: recommended ? "accent" : risky ? "status-warning" : "text-muted",
+                labelColor: risky && !recommended ? "status-warning" : "text-base",
+                labelWeight: recommended ? "semibold" : undefined,
               },
             ),
           )
@@ -854,6 +900,7 @@ function setup(ctx: WindowContext): void {
               btn("Send", () => submitCustom(sid, item), {
                 key: "custom-send",
                 variant: "submit",
+                shrink: false,
                 disabled: customEditor.Text().trim() === "" || busyItem,
               }),
             ]),
@@ -873,7 +920,7 @@ function setup(ctx: WindowContext): void {
               fire()
             },
           },
-          [ui.markdown({ source: item.details, w: "full" })],
+          [ui.markdown({ source: item.details, w: "full", minW: 0 })],
         ),
       )
     }
@@ -893,6 +940,7 @@ function setup(ctx: WindowContext): void {
       btn("Send", () => submitChat(sid, item), {
         key: "chat-send",
         variant: "submit",
+        shrink: false,
         disabled: chatEditor.Text().trim() === "" || !!st.busy[item.id],
       }),
     ])
@@ -926,7 +974,7 @@ function setup(ctx: WindowContext): void {
       )
     }
     for (const m of thread) inner.push(threadNode(sid, snap, m))
-    const scrollCol = ui.col({ key: "discuss-scroll", w: "full", grow: 1, minH: 0, scrollY: true, stickBottom: true, px: 2, py: 4, gap: 8 }, inner)
+    const scrollCol = ui.col({ key: "discuss-scroll", w: "full", grow: 1, minW: 0, minH: 0, scrollY: true, stickBottom: true, px: 2, py: 4, gap: 8 }, inner)
     if (!isOpen) return scrollCol
     return ui.col({ key: "discuss-wrap", w: "full", grow: 1, minH: 0, gap: 8 }, [scrollCol, composerNode(sid, item)])
   }
@@ -948,7 +996,9 @@ function setup(ctx: WindowContext): void {
       for (const other of others.slice(0, 5)) {
         const osid = other.sessionID
         nodes.push(
-          btn(
+          cardRow(
+            `empty-other-${osid}`,
+            "",
             `→ ${other.title} (${other.openCount} open${other.blockingCount > 0 ? `, ${other.blockingCount} blocking` : ""})`,
             () => {
               try {
@@ -957,7 +1007,6 @@ function setup(ctx: WindowContext): void {
                 // ignore
               }
             },
-            { variant: "ghost", w: "full" },
           ),
         )
       }
@@ -988,7 +1037,7 @@ function setup(ctx: WindowContext): void {
       { text: ` · ${kindLabel(item.kind)}`, color: "text-muted" },
     ]
     if (item.autoCaptured) tagParts.push({ text: " · auto", color: "text-faint" })
-    if (item.originAgent) tagParts.push({ text: ` [subagent: ${item.originAgent}]`, color: "text-muted" })
+    if (item.originAgent) tagParts.push({ text: ` [subagent: ${softBreak(item.originAgent)}]`, color: "text-muted" })
     if (item.snoozedAt !== undefined && isOpen) tagParts.push({ text: " [snoozed]", color: "text-muted" })
 
     const actionNodes: UiNode[] = []
@@ -1038,16 +1087,18 @@ function setup(ctx: WindowContext): void {
     const tabBody: UiNode =
       st.tab === "discuss"
         ? discussNodes(sid, snap, item)
-        : ui.col({ key: "decision-scroll", w: "full", grow: 1, minH: 0, scrollY: true, px: 2, py: 4 }, [
+        : ui.col({ key: "decision-scroll", w: "full", grow: 1, minW: 0, minH: 0, scrollY: true, px: 2, py: 4 }, [
             ui.col({ w: "full", gap: 8 }, decisionNodes(sid, snap, item)),
           ])
 
     return ui.col({ key: "focus", w: "full", grow: 1, minH: 0, gap: 6 }, [
-      ui.rich(tagParts, { size: 12, wrap: true }),
+      ui.rich(tagParts, { size: 12, wrap: true, shrink: true, minW: 0 }),
       text(item.title, "text-base", "bold", 14),
-      ui.row({ gap: 8, align: "center", w: "full" }, [
+      ui.row({ gap: 8, align: "center", w: "full", wrap: true }, [
         ui.segmented({
           key: "tabs",
+          shrink: true,
+          minW: 0,
           items: [
             { id: "decision", label: "Decision" },
             { id: "discuss", label: discussLabel },
@@ -1064,8 +1115,15 @@ function setup(ctx: WindowContext): void {
       ]),
       ...(pending
         ? [
-            ui.row({ key: "pending-close", gap: 8, align: "center", w: "full" }, [
-              text(`Closing: ${pending.decision} · ${pendingSecs}s`, "status-warning"),
+            ui.row({ key: "pending-close", gap: 8, align: "center", w: "full", wrap: true }, [
+              ui.text(softBreak(`Closing: ${pending.decision} · ${pendingSecs}s`), {
+                size: 13,
+                color: "status-warning",
+                wrap: true,
+                grow: 1,
+                minW: 0,
+                shrink: true,
+              }),
               btn("Undo", () => void simpleAction(sid, "__undo", "Undo close", () => rpcCall("undoClose", { sessionID: sid }, sid)), {
                 variant: "ghost",
                 disabled: !!st.busy["__undo"],
@@ -1107,14 +1165,15 @@ function setup(ctx: WindowContext): void {
           const label = `${kindLabel(item.kind)} · ${item.title}${item.snoozedAt !== undefined ? " [snoozed]" : ""}${chatCount > 0 ? ` · ${chatCount} chat` : ""}${replying ? " · replying…" : ""}`
           const itemID = item.id
           nodes.push(
-            btn(
+            cardRow(
+              `inbox-${item.id}`,
+              "",
               label,
               () => {
                 setFocus(sid, itemID)
                 stateFor(sid).view = "focus"
                 fire()
               },
-              { key: `inbox-${item.id}`, variant: "ghost", w: "full" },
             ),
           )
         }
@@ -1126,7 +1185,9 @@ function setup(ctx: WindowContext): void {
       for (const other of others) {
         const osid = other.sessionID
         nodes.push(
-          btn(
+          cardRow(
+            `other-${other.sessionID}`,
+            "",
             `${other.title} · ${other.openCount} open${other.blockingCount > 0 ? ` · ${other.blockingCount} blocking` : ""}`,
             () => {
               try {
@@ -1135,7 +1196,6 @@ function setup(ctx: WindowContext): void {
                 // ignore
               }
             },
-            { key: `other-${other.sessionID}`, variant: "ghost", w: "full" },
           ),
         )
       }
@@ -1149,19 +1209,20 @@ function setup(ctx: WindowContext): void {
       for (const item of snap.closed) {
         const itemID = item.id
         nodes.push(
-          btn(
+          cardRow(
+            `closed-${item.id}`,
+            "",
             `✓ ${kindLabel(item.kind)} · ${item.title} → ${item.answer ?? item.withdrawnReason ?? "No answer"}`,
             () => {
               setFocus(sid, itemID)
               stateFor(sid).view = "focus"
               fire()
             },
-            { key: `closed-${item.id}`, variant: "ghost", w: "full" },
           ),
         )
       }
     }
-    return ui.col({ key: "inbox", w: "full", grow: 1, minH: 0, scrollY: true, px: 2, py: 4 }, [
+    return ui.col({ key: "inbox", w: "full", grow: 1, minW: 0, minH: 0, scrollY: true, px: 2, py: 4 }, [
       ui.col({ w: "full", gap: 8 }, nodes),
     ])
   }
@@ -1202,7 +1263,7 @@ function setup(ctx: WindowContext): void {
     const headerParts: UiRichSegment[] = [{ text: "Attention", bold: true, color: "text-strong" }]
     headerParts.push({ text: ` · ${openCount} open`, color: "text-muted" })
     if (blockingCount > 0) headerParts.push({ text: ` · ${blockingCount} blocking`, color: "status-danger" })
-    const headerRow: UiNode[] = [ui.rich(headerParts, { size: 13, wrap: true })]
+    const headerRow: UiNode[] = [ui.rich(headerParts, { size: 13, wrap: true, shrink: true, minW: 0 })]
     if (st.view === "focus" && openCount > 1) {
       const idx = focusIndex(snap.open, st.focusID)
       headerRow.push(ui.spacer({ grow: 1 }))
@@ -1214,9 +1275,11 @@ function setup(ctx: WindowContext): void {
     }
     const pause = activePause(snap, nowMs)
     const body: UiNode[] = [
-      ui.row({ key: "header", gap: 8, align: "center", w: "full" }, headerRow),
+      ui.row({ key: "header", gap: 8, align: "center", w: "full", wrap: true }, headerRow),
       ui.segmented({
         key: "view-switch",
+        shrink: true,
+        minW: 0,
         items: [
           { id: "focus", label: "Focus" },
           { id: "inbox", label: "Inbox" },

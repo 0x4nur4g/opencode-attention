@@ -781,9 +781,10 @@ describe("decision view", () => {
   test("recommended: ★ label, (Recommended) stripped from display, original string sent", async () => {
     const h = await loadBundle({ snapshot: snap() })
     const texts = h.texts()
-    expect(texts.join("\n")).toContain("★ Postgres")
+    expect(texts.join("\n")).toContain("★")
+    expect(texts.join("\n")).toContain("Postgres")
     expect(texts.join("\n")).not.toContain("(Recommended)")
-    expect(await h.click("★ Postgres")).toBe(true)
+    expect(await h.click("Postgres")).toBe(true)
     const answers = h.server.callsFor("answer")
     expect(answers.length).toBe(1)
     expect(answers[0].input).toMatchObject({ sessionID: SESS, itemID: "i1", answer: "Postgres (Recommended)", typed: false })
@@ -794,8 +795,9 @@ describe("decision view", () => {
       snapshot: makeSnapshot({ open: [makeItem({ options: ["Delete old data", "Keep both"], recommended: undefined })] }),
     })
     let texts = h.texts()
-    expect(texts.join("\n")).toContain("! Delete old data")
-    expect(await h.click("! Delete old data")).toBe(true)
+    expect(texts.join("\n")).toContain("[1] !")
+    expect(texts.join("\n")).toContain("Delete old data")
+    expect(await h.click("Delete old data")).toBe(true)
     expect(h.server.callsFor("answer").length).toBe(0)
     texts = h.texts()
     const joined = texts.join("\n")
@@ -1318,6 +1320,84 @@ describe("manifest", () => {
   })
 })
 
+describe("wrapping (no horizontal overflow)", () => {
+  test("focus: long option label is a wrapping card row, not a ui.button; texts carry wrap/shrink/minW", async () => {
+    const longOpt = "Delete-the-very-long-unspaced-token-that-keeps-going-and-going-0123456789"
+    const h = await loadBundle({
+      snapshot: makeSnapshot({
+        open: [makeItem({ options: [longOpt, "Keep both"], recommended: undefined })],
+      }),
+    })
+    const tree = h.render()
+    const buttons = allNodes(tree).filter((n) => n.type === "button")
+    expect(buttons.some((b) => String(b.props.text ?? "").includes("Delete-the-very-long"))).toBe(false)
+    const cards = allNodes(tree).filter(
+      (n) => n.type === "row" && typeof n.props.onPress === "function" && collectTexts(n).join("\n").includes("Delete-the-very-long"),
+    )
+    expect(cards.length).toBeGreaterThan(0)
+    const labelNode = allNodes(cards[0]!).find(
+      (n) => n.type === "text" && String(n.content ?? "").includes("Delete-the-very-long"),
+    )
+    expect(labelNode).toBeTruthy()
+    expect(labelNode!.props.wrap).toBe(true)
+    expect(labelNode!.props.grow).toBe(1)
+    expect(labelNode!.props.minW).toBe(0)
+    expect(labelNode!.props.shrink).toBe(true)
+    // Risky marker lives in the gutter, not the label.
+    expect(collectTexts(tree).join("\n")).toContain("[1] !")
+    // Every growing text wraps and can shrink to minW 0.
+    for (const n of allNodes(tree).filter((n) => n.type === "text")) {
+      if (n.props?.grow === 1) {
+        expect(n.props.wrap).toBe(true)
+        expect(n.props.minW).toBe(0)
+      }
+    }
+    // Header-action row (segmented + Snooze/Dismiss) wraps onto a second line if needed.
+    const segRows = allNodes(tree).filter(
+      (n) => n.type === "row" && (n.children ?? []).some((c: any) => c?.__node && c.type === "segmented"),
+    )
+    expect(segRows.length).toBeGreaterThan(0)
+    expect(segRows[0]!.props.wrap).toBe(true)
+    const seg = allNodes(tree).find((n) => n.type === "segmented" && n.props?.key === "tabs")!
+    expect(seg.props.shrink).toBe(true)
+    expect(seg.props.minW).toBe(0)
+    // Composer field grows with minW 0; Send does not shrink.
+    const field = findField(tree, "Ask, refine, or add context…")!
+    expect(field.props.grow).toBe(1)
+    expect(field.props.minW).toBe(0)
+    const send = buttons.find((b) => b.props.text === "Send" && b.props.key === "chat-send")
+    expect(send?.props.shrink).toBe(false)
+  })
+
+  test("discuss you-message and inbox rows carry wrap props", async () => {
+    const longText = "please-explain-this-extremely-long-unspaced-token-in-detail-now"
+    const h = await loadBundle({
+      snapshot: makeSnapshot({
+        open: [makeItem({ id: "x1", title: "A very long inbox title that must wrap instead of overflowing the panel" })],
+        chat: [{ id: "y1", kind: "you", itemID: "x1", text: longText, at: 1, status: "answered" }],
+      }),
+    })
+    expect(h.clickSegmentedLabel("Discuss")).toBe(true)
+    const dTree = h.render()
+    const youNode = allNodes(dTree).find((n) => n.type === "text" && String(n.content ?? "").includes("please-explain-this-extremely-long"))
+    expect(youNode).toBeTruthy()
+    // Display-only soft break inserted inside the long token.
+    expect(String(youNode!.content)).not.toBe(longText)
+    expect(youNode!.props.wrap).toBe(true)
+    expect(h.clickSegmentedLabel("Inbox")).toBe(true)
+    const iTree = h.render()
+    const rows = allNodes(iTree).filter(
+      (n) => n.type === "row" && typeof n.props.onPress === "function" && collectTexts(n).join("\n").includes("very long inbox title"),
+    )
+    expect(rows.length).toBeGreaterThan(0)
+    const labelNode = allNodes(rows[0]!).find((n) => n.type === "text" && String(n.content ?? "").includes("very long inbox title"))
+    expect(labelNode).toBeTruthy()
+    expect(labelNode!.props.wrap).toBe(true)
+    expect(labelNode!.props.grow).toBe(1)
+    expect(labelNode!.props.minW).toBe(0)
+  })
+})
+
 // ---------- (b) bundle audit ----------
 
 describe("bundle audit", () => {
@@ -1477,7 +1557,7 @@ describe("review regressions", () => {
     h.setSession({ id: SESS, serverId: "local", directory: "/proj", title: "Session 1" })
     await h.flush()
     // In A: pending confirm (risky option) + typed chat draft.
-    expect(await h.click("! Delete old data")).toBe(true)
+    expect(await h.click("Delete old data")).toBe(true)
     expect(h.texts().join("\n")).toContain("Confirm action")
     const chat = findField(h.render(), "Ask, refine, or add context…")!.props.editor
     chat.SetText("draft in A")
