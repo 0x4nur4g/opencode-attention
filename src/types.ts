@@ -137,6 +137,8 @@ export interface AttentionOptions {
   autoCloseWhenEmpty?: boolean
   /** Send system notification when blurred on arrival (default: true). */
   notifyOnArrival?: boolean
+  /** Scope of the desktop composer pill: current project ("repo", default) or current session ("session"). */
+  composerPillScope?: "repo" | "session"
   discuss?: {
     /** Model spec as "provider/model" or "provider/model#variant". */
     model?: string
@@ -160,6 +162,7 @@ export interface ResolvedOptions {
   autoOpenPanel: boolean
   autoCloseWhenEmpty: boolean
   notifyOnArrival: boolean
+  composerPillScope: "repo" | "session"
   discuss: {
     model?: ModelSpec
     maxTurns: number

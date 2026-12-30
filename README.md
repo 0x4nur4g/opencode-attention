@@ -65,6 +65,7 @@ All options are optional:
         "autoOpenPanel": true,
         "autoCloseWhenEmpty": true,
         "notifyOnArrival": true,
+        "composerPillScope": "repo",
         "discuss": {
           "model": "openai/gpt-6-luna-fast#max",
           "maxTurns": 6,
@@ -80,6 +81,8 @@ All options are optional:
   ]
 }
 ```
+
+`composerPillScope` scopes the desktop composer pill: `"repo"` (default) counts open items across the current project, `"session"` counts only the current session.
 
 ### How the model is chosen (for DISCUSS and Idle Attention Catcher)
 

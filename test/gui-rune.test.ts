@@ -1193,6 +1193,56 @@ describe("composer pill", () => {
   })
 })
 
+describe("composer pill scope", () => {
+  const withOthers = () =>
+    makeSnapshot({
+      open: [makeItem()],
+      otherSessions: [{ sessionID: OTHER, title: "Other session", openCount: 2, blockingCount: 0 }],
+    })
+
+  test("repo scope (default): counts and lists other sessions", async () => {
+    const h = await loadBundle({ snapshot: withOthers() })
+    const pill = h.pill()
+    expect(pill.view?.label).toBe("3 items need attention")
+    const rowText = (pill.view?.rows ?? []).map((r: any) => `${r.label} ${r.detail ?? ""}`).join("\n")
+    expect(rowText).toContain("Other session")
+  })
+
+  test("session scope: only current-session items count, tone, label, and rows", async () => {
+    const h = await loadBundle({ options: { composerPillScope: "session" }, snapshot: withOthers() })
+    const pill = h.pill()
+    expect(pill.view?.label).toBe("1 item needs attention")
+    expect(pill.view?.tone).toBe("warning")
+    const rowText = (pill.view?.rows ?? []).map((r: any) => `${r.label} ${r.detail ?? ""}`).join("\n")
+    expect(rowText).toContain("Pick a database")
+    expect(rowText).not.toContain("Other session")
+  })
+
+  test("session scope: hidden when the session has no open items and is not paused", async () => {
+    const h = await loadBundle({
+      options: { composerPillScope: "session" },
+      snapshot: makeSnapshot({
+        open: [],
+        otherSessions: [{ sessionID: OTHER, title: "Other session", openCount: 2, blockingCount: 1 }],
+      }),
+    })
+    expect(h.pill().view).toBeNull()
+  })
+
+  test("session scope: paused pill still shows with no open items", async () => {
+    const now = Date.now()
+    const h = await loadBundle({
+      options: { composerPillScope: "session" },
+      snapshot: makeSnapshot({
+        open: [],
+        pause: { until: now + 12 * 60000, pausedAt: now, durationMinutes: 30 },
+        now,
+      }),
+    })
+    expect(h.pill().view?.label).toMatch(/^Attention paused \(\d+m\)$/)
+  })
+})
+
 describe("fallback polling", () => {
   test("thinking message: re-fetched by timer (~2.5s) without events; stops when nothing waits", async () => {
     const h = await loadBundle({

@@ -292,6 +292,10 @@ function setup(ctx) {
     const opts = ctx.options ?? {};
     return opts[name] !== false;
   };
+  const pillSessionOnly = () => {
+    const opts = ctx.options ?? {};
+    return opts.composerPillScope === "session";
+  };
   const fire = () => {
     if (!disposed)
       changed.Fire();
@@ -1350,13 +1354,14 @@ function setup(ctx) {
       const snap = snapshots.get(sid);
       if (!snap)
         return null;
-      const others = snap.otherSessions.filter((o) => o.openCount > 0);
+      const sessionOnly = pillSessionOnly();
+      const others = sessionOnly ? [] : snap.otherSessions.filter((o) => o.openCount > 0);
       const otherOpen = others.reduce((n, o) => n + o.openCount, 0);
       const total = snap.open.length + otherOpen;
-      if (total === 0)
+      const pause = activePause(snap, Date.now());
+      if (total === 0 && !(sessionOnly && pause))
         return null;
       const blocking = snap.open.filter((i) => i.urgency === "blocking").length + others.reduce((n, o) => n + o.blockingCount, 0);
-      const pause = activePause(snap, Date.now());
       const label = pause ? `Attention paused (${Math.max(0, Math.ceil((pause.until - Date.now()) / 60000))}m)` : total === 1 ? "1 item needs attention" : `${total} items need attention`;
       const tone = !pause && blocking > 0 ? "danger" : "warning";
       const rows = [];
@@ -1402,7 +1407,7 @@ function setup(ctx) {
         return;
       const snap = snapshots.get(sid);
       const own = snap?.open.length ?? 0;
-      const otherOpen = snap ? snap.otherSessions.reduce((n, o) => n + o.openCount, 0) : 0;
+      const otherOpen = pillSessionOnly() ? 0 : snap ? snap.otherSessions.reduce((n, o) => n + o.openCount, 0) : 0;
       stateFor(sid).view = own === 0 && otherOpen > 0 ? "inbox" : "focus";
       try {
         Layout.OpenPanel("main", { sessionId: sid });

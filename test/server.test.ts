@@ -1136,6 +1136,9 @@ describe("opencode-attention server plugin", () => {
     expect(defaults.discuss.maxTurns).toBe(6)
     expect(defaults.autoCloseWhenEmpty).toBe(true)
     expect(resolveOptions({ autoCloseWhenEmpty: false }).autoCloseWhenEmpty).toBe(false)
+    expect(defaults.composerPillScope).toBe("repo")
+    expect(resolveOptions({ composerPillScope: "session" }).composerPillScope).toBe("session")
+    expect(resolveOptions({ composerPillScope: "bogus" as never }).composerPillScope).toBe("repo")
 
     // stripHeavyVariant strips #max / #xhigh / #high and preserves #low / #medium / #minimal / #none
     for (const heavy of ["max", "xhigh", "high", "HIGH"]) {

@@ -157,6 +157,7 @@ export function resolveOptions(raw: Record<string, unknown> | undefined): Resolv
     autoOpenPanel: opts.autoOpenPanel !== false,
     autoCloseWhenEmpty: opts.autoCloseWhenEmpty !== false,
     notifyOnArrival: opts.notifyOnArrival !== false,
+    composerPillScope: opts.composerPillScope === "session" ? "session" : "repo",
     discuss: {
       model: parseModelSpec(opts.discuss?.model),
       maxTurns: typeof opts.discuss?.maxTurns === "number" && opts.discuss.maxTurns >= 1 ? Math.min(opts.discuss.maxTurns, 30) : 6,
