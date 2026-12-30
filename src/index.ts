@@ -87,8 +87,9 @@ const realNorm = (path: string): string => {
 /**
  * Canonical (main worktree) folder for a session directory, derived from the
  * filesystem only: walk up to the first .git; a directory means that folder,
- * a file (linked worktree) is followed through gitdir:/commondir to the main
- * repo folder. No .git found -> the directory itself; read errors -> undefined.
+ * a file is followed through gitdir:/commondir — a normal linked worktree maps
+ * to the main repo folder, anything else (submodule, bare, separate gitdir)
+ * keeps its common dir. No .git found -> the directory itself; errors -> undefined.
  */
 function canonicalFromDirectory(directory: string): string | undefined {
   try {
@@ -110,19 +111,21 @@ function canonicalFromDirectory(directory: string): string | undefined {
         if (!match?.[1]) return undefined
         const gp = match[1].trim()
         const gitdir = gp.startsWith("/") ? gp : resolve(dir, gp)
-        let common: string | undefined
+        let common = gitdir
         try {
           const cd = readFileSync(join(gitdir, "commondir"), "utf8").trim()
           if (cd) common = cd.startsWith("/") ? cd : resolve(gitdir, cd)
         } catch {
-          // no commondir file: fall back to the gitdir path shape
+          // no commondir file: the gitdir itself is the common dir
         }
-        if (common) return realNorm(basename(common) === ".git" ? dirname(common) : common)
-        const marker = ["/.git/worktrees/", "/.git/modules/"]
-          .map((m) => gitdir.indexOf(m))
-          .filter((i) => i > 0)
-          .sort((a, b) => a - b)[0]
-        return realNorm(marker !== undefined ? gitdir.slice(0, marker) : dirname(gitdir))
+        // Only a normal linked worktree (common is a ".git" dir and this gitdir sits
+        // under its worktrees/) maps to the main repo folder. Everything else keeps
+        // the common dir itself: a submodule and its worktrees share
+        // <super>/.git/modules/<sub>, bare/separate gitdirs stay themselves.
+        if (basename(common) === ".git" && gitdir.startsWith(`${common}/worktrees/`)) {
+          return realNorm(dirname(common))
+        }
+        return realNorm(common)
       }
       const parent = dirname(dir)
       if (parent === dir) return realNorm(directory)

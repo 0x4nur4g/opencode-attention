@@ -2790,6 +2790,7 @@ export default Plugin.define({
         const targetID = routeSessionID ?? currentVisibleID
         if (targetID) {
           await refreshSnapshot(targetID).catch(() => undefined)
+          if (disposed) return
           knownSession =
             state.snapshots[targetID]?.otherSessions.some((o) => o.sessionID === change.sessionID) ?? false
         }

@@ -699,6 +699,77 @@ describe("opencode-attention server plugin", () => {
     }
   })
 
+  test("submodule layouts stay isolated; linked worktrees group with their main repo", async () => {
+    const queueDir = makeTempDir()
+    const superDir = join(queueDir, "super-repo")
+    const wtDir = join(queueDir, "wt-repo")
+    const subDir = join(superDir, "sub")
+    const sub2Dir = join(superDir, "sub2")
+    const subWtDir = join(queueDir, "sub-wt")
+    // Main (super) repo with a linked worktree.
+    mkdirSync(join(superDir, ".git", "worktrees", "wt1"), { recursive: true })
+    writeFileSync(join(superDir, ".git", "worktrees", "wt1", "commondir"), "../..\n")
+    mkdirSync(wtDir, { recursive: true })
+    writeFileSync(join(wtDir, ".git"), `gitdir: ${join(superDir, ".git", "worktrees", "wt1")}\n`)
+    // Submodule: its gitdir is a full git dir under .git/modules/<sub> (no commondir file).
+    mkdirSync(join(superDir, ".git", "modules", "sub"), { recursive: true })
+    mkdirSync(subDir, { recursive: true })
+    writeFileSync(join(subDir, ".git"), `gitdir: ${join(superDir, ".git", "modules", "sub")}\n`)
+    // Worktree of the submodule: gitdir under the submodule's worktrees/, commondir back to it.
+    mkdirSync(join(superDir, ".git", "modules", "sub", "worktrees", "subwt"), { recursive: true })
+    writeFileSync(join(superDir, ".git", "modules", "sub", "worktrees", "subwt", "commondir"), "../..\n")
+    mkdirSync(subWtDir, { recursive: true })
+    writeFileSync(
+      join(subWtDir, ".git"),
+      `gitdir: ${join(superDir, ".git", "modules", "sub", "worktrees", "subwt")}\n`,
+    )
+    // Sibling submodule with its own gitdir.
+    mkdirSync(join(superDir, ".git", "modules", "sub2"), { recursive: true })
+    mkdirSync(sub2Dir, { recursive: true })
+    writeFileSync(join(sub2Dir, ".git"), `gitdir: ${join(superDir, ".git", "modules", "sub2")}\n`)
+
+    const env = createMockContext({
+      queueDir,
+      sessions: {
+        ses_super: { id: "ses_super", title: "Super", projectID: "id-super", directory: superDir },
+        ses_wt: { id: "ses_wt", title: "Worktree", projectID: "id-wt", directory: wtDir },
+        ses_sub: { id: "ses_sub", title: "Submodule", projectID: "id-sub", directory: subDir },
+        ses_subwt: { id: "ses_subwt", title: "Submodule worktree", projectID: "id-subwt", directory: subWtDir },
+        ses_sub2: { id: "ses_sub2", title: "Sibling submodule", projectID: "id-sub2", directory: sub2Dir },
+      },
+    })
+    const cleanup = await setupAttention(env.ctx)
+    try {
+      const post = env.tools.get("attention_post")
+      for (const [sessionID, id] of [
+        ["ses_super", "super-item"],
+        ["ses_wt", "wt-item"],
+        ["ses_sub", "sub-item"],
+        ["ses_subwt", "subwt-item"],
+        ["ses_sub2", "sub2-item"],
+      ]) {
+        await post.execute(
+          { id, title: `Question ${id}`, plainSummary: "Choose.", options: ["A", "B"] },
+          { sessionID, agent: "build" },
+        )
+      }
+      const canonicalOf = (sessionID: string, id: string) =>
+        JSON.parse(readFileSync(join(queueDir, sessionID, `${id}.json`), "utf8")).canonical
+      expect(canonicalOf("ses_super", "super-item")).toBe(realpathSync(superDir))
+      expect(canonicalOf("ses_wt", "wt-item")).toBe(realpathSync(superDir))
+      expect(canonicalOf("ses_sub", "sub-item")).toBe(realpathSync(join(superDir, ".git", "modules", "sub")))
+      expect(canonicalOf("ses_subwt", "subwt-item")).toBe(realpathSync(join(superDir, ".git", "modules", "sub")))
+      expect(canonicalOf("ses_sub2", "sub2-item")).toBe(realpathSync(join(superDir, ".git", "modules", "sub2")))
+
+      const snapSuper = (await env.rpcHandlers.snapshot!({ sessionID: "ses_super" }, {})) as SessionSnapshot
+      expect(snapSuper.otherSessions.map((s) => s.sessionID)).toEqual(["ses_wt"])
+      const snapSub = (await env.rpcHandlers.snapshot!({ sessionID: "ses_sub" }, {})) as SessionSnapshot
+      expect(snapSub.otherSessions.map((s) => s.sessionID)).toEqual(["ses_subwt"])
+    } finally {
+      await cleanup()
+    }
+  })
+
   test("global project sessions scope by directory", async () => {
     const queueDir = makeTempDir()
     const sessions = {
