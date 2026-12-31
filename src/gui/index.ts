@@ -95,10 +95,20 @@ function setup(ctx: WindowContext): void {
     }
     return st
   }
-  const toast = (desc: string, variant: "default" | "success" | "error" | "warning" = "default"): void => {
+  const toast = (
+    desc: string,
+    variant: "default" | "success" | "error" | "warning" = "default",
+    actions?: ToastAction[],
+  ): void => {
     try {
       // ToastVariant has no "warning"; normal arrivals use the default tone.
-      Toast.Show({ title: "Attention", description: desc, variant: variant === "warning" ? "default" : variant })
+      const spec: ToastSpec = {
+        title: "Attention",
+        description: desc,
+        variant: variant === "warning" ? "default" : variant,
+      }
+      if (actions && actions.length > 0) spec.actions = actions
+      Toast.Show(spec)
     } catch {
       // host toast unavailable
     }
@@ -562,17 +572,48 @@ function setup(ctx: WindowContext): void {
     const isActive = !!act && (parsed.sessionID === act || parsed.sessionID === actSnap?.sessionID)
     if (parsed.reason === "posted" && isActive && act) {
       const msg = parsed.title ?? "A new item needs your attention."
-      toast(msg, parsed.urgency === "blocking" ? "error" : "warning")
+      const server = (typeof ev?.serverId === "string" ? ev.serverId : undefined) ?? serverFor(act)
+      const openArrival = (): void => {
+        if (disposed) return
+        if (activeID() !== act) {
+          try {
+            Tabs.Open({ sessionId: act, server })
+          } catch {
+            // ignore
+          }
+        }
+        if (parsed.itemID) setFocus(act, parsed.itemID)
+        stateFor(act).view = "focus"
+        try {
+          Layout.OpenPanel("main", { sessionId: act })
+        } catch {
+          // ignore
+        }
+        const snap = snapshots.get(act)
+        if (
+          !snap ||
+          (parsed.itemID &&
+            !snap.open.some((i) => i.id === parsed.itemID) &&
+            !snap.closed.some((i) => i.id === parsed.itemID))
+        ) {
+          void refresh(act)
+        }
+        fire()
+      }
+      toast(msg, parsed.urgency === "blocking" ? "error" : "warning", [
+        { label: "Open", variant: "primary", run: openArrival },
+      ])
       if (optTrue("notifyOnArrival")) {
         try {
           Notifications.Notify({
             title: "Attention",
             body: msg,
             sessionId: act,
-            server: (typeof ev?.serverId === "string" ? ev.serverId : undefined) ?? serverFor(act),
+            server,
             id: parsed.itemID
               ? `attention:${parsed.sessionID}:${parsed.itemID}`
               : `attention:${parsed.sessionID}`,
+            onClick: openArrival,
           })
         } catch {
           // ignore

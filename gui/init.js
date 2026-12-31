@@ -317,9 +317,16 @@ function setup(ctx) {
     }
     return st;
   };
-  const toast = (desc, variant = "default") => {
+  const toast = (desc, variant = "default", actions) => {
     try {
-      Toast.Show({ title: "Attention", description: desc, variant: variant === "warning" ? "default" : variant });
+      const spec = {
+        title: "Attention",
+        description: desc,
+        variant: variant === "warning" ? "default" : variant
+      };
+      if (actions && actions.length > 0)
+        spec.actions = actions;
+      Toast.Show(spec);
     } catch {}
   };
   const readRouted = () => {
@@ -746,15 +753,39 @@ function setup(ctx) {
     const isActive = !!act && (parsed.sessionID === act || parsed.sessionID === actSnap?.sessionID);
     if (parsed.reason === "posted" && isActive && act) {
       const msg = parsed.title ?? "A new item needs your attention.";
-      toast(msg, parsed.urgency === "blocking" ? "error" : "warning");
+      const server = (typeof ev?.serverId === "string" ? ev.serverId : undefined) ?? serverFor(act);
+      const openArrival = () => {
+        if (disposed)
+          return;
+        if (activeID() !== act) {
+          try {
+            Tabs.Open({ sessionId: act, server });
+          } catch {}
+        }
+        if (parsed.itemID)
+          setFocus(act, parsed.itemID);
+        stateFor(act).view = "focus";
+        try {
+          Layout.OpenPanel("main", { sessionId: act });
+        } catch {}
+        const snap = snapshots.get(act);
+        if (!snap || parsed.itemID && !snap.open.some((i) => i.id === parsed.itemID) && !snap.closed.some((i) => i.id === parsed.itemID)) {
+          refresh(act);
+        }
+        fire();
+      };
+      toast(msg, parsed.urgency === "blocking" ? "error" : "warning", [
+        { label: "Open", variant: "primary", run: openArrival }
+      ]);
       if (optTrue("notifyOnArrival")) {
         try {
           Notifications.Notify({
             title: "Attention",
             body: msg,
             sessionId: act,
-            server: (typeof ev?.serverId === "string" ? ev.serverId : undefined) ?? serverFor(act),
-            id: parsed.itemID ? `attention:${parsed.sessionID}:${parsed.itemID}` : `attention:${parsed.sessionID}`
+            server,
+            id: parsed.itemID ? `attention:${parsed.sessionID}:${parsed.itemID}` : `attention:${parsed.sessionID}`,
+            onClick: openArrival
           });
         } catch {}
       }

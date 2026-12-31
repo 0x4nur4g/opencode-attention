@@ -1119,6 +1119,102 @@ describe("arrival events", () => {
     expect(h.calls.openPanel.length).toBe(0)
     expect(h.calls.notifies.length).toBeGreaterThan(0)
   })
+
+  test("arrival toast Open action opens panel in foreground focused on new item", async () => {
+    const first = makeItem({ id: "i1", title: "First item" })
+    const second = makeItem({ id: "new1", title: "-database choice", urgency: "blocking" })
+    const h = await loadBundle({ options: { autoOpenPanel: false }, snapshot: makeSnapshot({ open: [first] }) })
+    // Put panel in Inbox view first so we verify Open switches back to Focus.
+    h.clickSegmentedLabel("Inbox")
+    await h.flush()
+    h.setSnapshot(makeSnapshot({ open: [first, second] }))
+    posted(h)
+    await h.flush()
+
+    const toastSpec = h.calls.toasts.at(-1)
+    expect(toastSpec?.actions).toHaveLength(1)
+    expect(toastSpec.actions[0].label).toBe("Open")
+    expect(toastSpec.actions[0].variant).toBe("primary")
+    expect(typeof toastSpec.actions[0].run).toBe("function")
+
+    toastSpec.actions[0].run()
+    await h.flush()
+
+    const open = h.calls.openPanel.at(-1)
+    expect(open?.id).toBe("main")
+    expect(open?.options?.sessionId).toBe(SESS)
+    expect(open?.options?.background).toBeUndefined()
+    expect(h.calls.tabsOpen).toHaveLength(0)
+    const rendered = h.texts().join("\n")
+    expect(rendered).toContain("-database choice")
+    expect(rendered).toContain("Decision")
+  })
+
+  test("arrival toast Open clicked before refresh lands still focuses new item", async () => {
+    const first = makeItem({ id: "i1", title: "First item" })
+    const second = makeItem({ id: "new1", title: "-database choice", urgency: "blocking" })
+    const h = await loadBundle({ options: { autoOpenPanel: false }, snapshot: makeSnapshot({ open: [first] }) })
+    const freshSnap = makeSnapshot({ open: [first, second] })
+    h.setSnapshot(freshSnap)
+    h.server.hold("snapshot")
+    posted(h)
+    // Click Open BEFORE the held snapshot RPC resolves.
+    h.calls.toasts.at(-1).actions[0].run()
+    h.server.release("snapshot", freshSnap)
+    await h.flush()
+
+    expect(h.calls.openPanel.at(-1)?.options?.background).toBeUndefined()
+    expect(h.texts().join("\n")).toContain("-database choice")
+  })
+
+  test("arrival toast Open switches back to session tab if user navigated away", async () => {
+    const first = makeItem({ id: "i1", title: "First item" })
+    const second = makeItem({ id: "new1", title: "-database choice", urgency: "blocking" })
+    const h = await loadBundle({ options: { autoOpenPanel: false }, snapshot: makeSnapshot({ open: [first, second] }) })
+    posted(h)
+    await h.flush()
+    // User switches to another session tab before clicking Open.
+    h.setSession({ id: OTHER, serverId: "local", directory: "/proj", title: "Other" })
+    await h.flush()
+
+    h.calls.toasts.at(-1).actions[0].run()
+    await h.flush()
+
+    expect(h.calls.tabsOpen).toHaveLength(1)
+    expect(h.calls.tabsOpen[0]).toEqual({ sessionId: SESS, server: "local" })
+    const open = h.calls.openPanel.at(-1)
+    expect(open?.id).toBe("main")
+    expect(open?.options?.sessionId).toBe(SESS)
+    expect(open?.options?.background).toBeUndefined()
+  })
+
+  test("OS notification onClick opens panel in foreground focused on new item", async () => {
+    const first = makeItem({ id: "i1", title: "First item" })
+    const second = makeItem({ id: "new1", title: "-database choice", urgency: "blocking" })
+    const h = await loadBundle({ options: { autoOpenPanel: false }, snapshot: makeSnapshot({ open: [first, second] }) })
+    posted(h)
+    await h.flush()
+
+    const notif = h.calls.notifies.at(-1)
+    expect(typeof notif?.onClick).toBe("function")
+    notif.onClick()
+    await h.flush()
+
+    const open = h.calls.openPanel.at(-1)
+    expect(open?.id).toBe("main")
+    expect(open?.options?.sessionId).toBe(SESS)
+    expect(open?.options?.background).toBeUndefined()
+    expect(h.texts().join("\n")).toContain("-database choice")
+  })
+
+  test("non-arrival toasts omit actions", async () => {
+    const h = await loadBundle({ snapshot: makeSnapshot({ open: [makeItem({ kind: "ack", options: ["Acknowledge"], recommended: 0 })] }) })
+    expect(await h.click("Acknowledge")).toBe(true)
+    await h.flush()
+    const ackToast = h.calls.toasts.find((t: any) => t.description === "Acknowledged silently.")
+    expect(ackToast).toBeTruthy()
+    expect(ackToast.actions).toBeUndefined()
+  })
 })
 
 describe("queue empties", () => {
